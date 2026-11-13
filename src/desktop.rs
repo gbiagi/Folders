@@ -15,6 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, FindWindowW, GetClassNameW, GetClientRect, GetParent, IsWindow,
 };
 
+#[allow(dead_code)] // handles are kept for the next phases (icon layout, hiding)
 pub struct DesktopHost {
     pub progman: HWND,
     pub defview: Option<HWND>,
