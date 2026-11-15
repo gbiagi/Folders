@@ -10,9 +10,12 @@
 //! with the desktop (Win+D, Show desktop).
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{BOOL, HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, CreateRoundRectRgn, SetWindowRgn};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetClassNameW, GetClientRect, GetParent, IsWindow,
+    FindWindowExW, FindWindowW, GetClassNameW, GetClientRect, GetParent, GetWindowLongPtrW,
+    IsWindow, SetParent, SetWindowLongPtrW, SetWindowPos, GWL_STYLE, HWND_TOP, SWP_NOACTIVATE,
+    WS_CHILD, WS_CLIPSIBLINGS, WS_POPUP,
 };
 
 #[allow(dead_code)] // handles are kept for the next phases (icon layout, hiding)
@@ -27,7 +30,14 @@ pub fn find_host() -> DesktopHost {
     let progman = unsafe { FindWindowW(w!("Progman"), PCWSTR::null()) }.unwrap_or_default();
 
     // Common case (Win10 22H2): DefView is a direct child of Progman.
-    if let Ok(dv) = unsafe { FindWindowExW(progman, HWND::default(), w!("SHELLDLL_DefView"), PCWSTR::null()) } {
+    if let Ok(dv) = unsafe {
+        FindWindowExW(
+            progman,
+            HWND::default(),
+            w!("SHELLDLL_DefView"),
+            PCWSTR::null(),
+        )
+    } {
         let parent = unsafe { GetParent(dv) }.unwrap_or(progman);
         return DesktopHost {
             progman,
@@ -40,13 +50,14 @@ pub fn find_host() -> DesktopHost {
     // Wallpaper slideshow / animated wallpaper: DefView under a top-level WorkerW.
     let mut sibling = HWND::default();
     loop {
-        let next = unsafe { FindWindowExW(HWND::default(), sibling, w!("WorkerW"), PCWSTR::null()) };
+        let next =
+            unsafe { FindWindowExW(HWND::default(), sibling, w!("WorkerW"), PCWSTR::null()) };
         match next {
             Ok(h) if !h.is_invalid() => {
                 sibling = h;
-                if let Ok(dv) =
-                    unsafe { FindWindowExW(h, HWND::default(), w!("SHELLDLL_DefView"), PCWSTR::null()) }
-                {
+                if let Ok(dv) = unsafe {
+                    FindWindowExW(h, HWND::default(), w!("SHELLDLL_DefView"), PCWSTR::null())
+                } {
                     return DesktopHost {
                         progman,
                         defview: Some(dv),
@@ -76,6 +87,7 @@ pub fn class_of(h: HWND) -> String {
     String::from_utf16_lossy(&buf[..n as usize])
 }
 
+#[allow(dead_code)]
 pub fn client_size(h: HWND) -> (i32, i32) {
     let mut r = windows::Win32::Foundation::RECT::default();
     if unsafe { GetClientRect(h, &mut r) }.is_err() {
@@ -88,15 +100,66 @@ pub fn alive(h: HWND) -> bool {
     !h.is_invalid() && unsafe { IsWindow(h).as_bool() }
 }
 
+/// Reparent a created popup into the desktop tree and turn it into a child.
+/// Creating it as a `WS_CHILD` of a foreign process fails, so this is the
+/// only reliable route.
+pub fn attach(h: HWND, parent: HWND) -> bool {
+    if !alive(parent) {
+        return false;
+    }
+    unsafe {
+        if SetParent(h, parent).is_err() {
+            return false;
+        }
+        let style = GetWindowLongPtrW(h, GWL_STYLE);
+        let child = (WS_CHILD.0 | WS_CLIPSIBLINGS.0) as isize;
+        let popup = WS_POPUP.0 as isize;
+        SetWindowLongPtrW(h, GWL_STYLE, (style & !popup) | child);
+    }
+    true
+}
+
+/// Position a child window given a rect in screen coordinates.
+pub fn place(h: HWND, screen: RECT, radius: i32) {
+    let parent = unsafe { GetParent(h) }.unwrap_or_default();
+    let (mut ox, mut oy) = (0, 0);
+    if alive(parent) {
+        let mut p = POINT::default();
+        unsafe {
+            let _ = ClientToScreen(parent, &mut p);
+        }
+        ox = p.x;
+        oy = p.y;
+    }
+    let w = (screen.right - screen.left).max(1);
+    let hh = (screen.bottom - screen.top).max(1);
+    unsafe {
+        let _ = SetWindowPos(
+            h,
+            HWND_TOP,
+            screen.left - ox,
+            screen.top - oy,
+            w,
+            hh,
+            SWP_NOACTIVATE,
+        );
+        if radius > 0 {
+            let rgn = CreateRoundRectRgn(0, 0, w + 1, hh + 1, radius * 2, radius * 2);
+            let _ = SetWindowRgn(h, rgn, BOOL(1));
+        }
+    }
+}
+
 /// Debug helper: print a window and its children up to `depth`.
+#[allow(dead_code)]
 pub fn dump_tree(h: HWND, depth: usize) {
     if !alive(h) || depth > 2 {
         return;
     }
     let pad = "  ".repeat(depth + 1);
-    println!("{pad}{:<24} {:?}", class_of(h), h);
-    let mut child = unsafe { windows::Win32::UI::WindowsAndMessaging::GetTopWindow(h) }
-        .unwrap_or_default();
+    crate::log!("{pad}{:<24} {:?}", class_of(h), h);
+    let mut child =
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetTopWindow(h) }.unwrap_or_default();
     let mut n = 0;
     while alive(child) && n < 6 {
         dump_tree(child, depth + 1);
@@ -112,12 +175,13 @@ pub fn dump_tree(h: HWND, depth: usize) {
 }
 
 /// Debug helper: print the first few top level windows in z-order.
+#[allow(dead_code)]
 pub fn dump_toplevel() {
     let mut h = unsafe { windows::Win32::UI::WindowsAndMessaging::GetTopWindow(HWND::default()) }
         .unwrap_or_default();
     let mut n = 0;
     while alive(h) && n < 12 {
-        println!("top[{n}] {:<24} {:?}", class_of(h), h);
+        crate::log!("top[{n}] {:<24} {:?}", class_of(h), h);
         h = unsafe {
             windows::Win32::UI::WindowsAndMessaging::GetWindow(
                 h,

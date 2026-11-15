@@ -1,31 +1,185 @@
-//! Anchor configuration for the spike.
+//! Configuration and layout math.
 //!
-//! Change `EDGE` and rebuild to move the trigger to another side of the
-//! screen. Once the interaction is validated this becomes per-group config
-//! (each group gets its own edge/anchor).
+//! `%APPDATA%\Folders\config.json` is the single source of truth:
+//!
+//! ```json
+//! {
+//!   "root": "C:\\Users\\me\\Groups",
+//!   "default_edge": "right",
+//!   "groups": [
+//!     { "folder": "Work",  "edge": "right", "slot": 0 },
+//!     { "folder": "Games", "edge": "right", "slot": 1 }
+//!   ]
+//! }
+//! ```
+//!
+//! Every subfolder of `root` becomes a group automatically; the file only
+//! stores where each one is anchored. Slots stack along an edge, so two groups
+//! can live on the same side.
 
-use std::ffi::c_void;
+use std::fs;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code)] // every variant is used by configuration, one at a time
+use crate::util;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Edge {
     Right,
-    Bottom,
     Left,
+    Bottom,
     Top,
 }
 
-/// First test: right edge, clear of the taskbar.
-pub const EDGE: Edge = Edge::Right;
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GroupCfg {
+    pub folder: String,
+    #[serde(default)]
+    pub edge: Option<Edge>,
+    #[serde(default)]
+    pub slot: Option<usize>,
+}
 
-/// Width (or height) of the invisible trigger strip in px.
-pub const STRIP_THICKNESS: i32 = 2;
-/// Length of the trigger strip in px.
-pub const STRIP_LENGTH: i32 = 320;
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Config {
+    pub root: String,
+    #[serde(default)]
+    pub default_edge: Option<Edge>,
+    #[serde(default)]
+    pub groups: Vec<GroupCfg>,
+}
+
+pub const TAB_THICK: i32 = 38; // vertical tabs: width / horizontal tabs: height
+pub const TAB_LONG: i32 = 116; // vertical tabs: height / horizontal tabs: width
+pub const TAB_GAP: i32 = 10;
+pub const TAB_START: i32 = 96; // distance from the top/left of the work area
+
+pub const PANEL_COLS: i32 = 4;
+pub const CELL_W: i32 = 84;
+pub const CELL_H: i32 = 92;
+pub const PANEL_PAD: i32 = 16;
+pub const PANEL_HEADER: i32 = 62;
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            root: default_root().display().to_string(),
+            default_edge: Some(Edge::Right),
+            groups: Vec::new(),
+        }
+    }
+}
+
+fn default_root() -> PathBuf {
+    let home = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join("Groups")
+}
+
+impl Config {
+    pub fn position() -> PathBuf {
+        util::appdata_dir().join("config.json")
+    }
+
+    pub fn load() -> Config {
+        let path = Self::position();
+        let mut cfg = match fs::read_to_string(&path) {
+            Ok(s) => serde_json::from_str::<Config>(&s).unwrap_or_else(|e| {
+                crate::log!("config.json is not valid ({e}); using defaults");
+                Config::default()
+            }),
+            Err(_) => Config::default(),
+        };
+
+        if cfg.root.trim().is_empty() {
+            cfg.root = default_root().display().to_string();
+        }
+        if cfg.default_edge.is_none() {
+            cfg.default_edge = Some(Edge::Right);
+        }
+
+        let _ = fs::create_dir_all(&cfg.root);
+        cfg.sync();
+        cfg.save();
+        cfg
+    }
+
+    pub fn save(&self) {
+        let path = Self::position();
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            let _ = fs::write(path, text);
+        }
+    }
+
+    pub fn root_path(&self) -> PathBuf {
+        PathBuf::from(&self.root)
+    }
+
+    /// Add folders that appeared on disk, drop entries whose folder is gone.
+    pub fn sync(&mut self) {
+        let root = self.root_path();
+        let mut on_disk: Vec<String> = Vec::new();
+        if let Ok(rd) = fs::read_dir(&root) {
+            for e in rd.flatten() {
+                if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    if let Some(n) = e.file_name().to_str() {
+                        if !n.starts_with('.') {
+                            on_disk.push(n.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        on_disk.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+
+        self.groups
+            .retain(|g| on_disk.iter().any(|n| n == &g.folder));
+
+        for name in on_disk {
+            if self.groups.iter().any(|g| g.folder == name) {
+                continue;
+            }
+            let edge = self.default_edge.unwrap_or(Edge::Right);
+            let slot = self.next_slot(edge);
+            self.groups.push(GroupCfg {
+                folder: name,
+                edge: Some(edge),
+                slot: Some(slot),
+            });
+        }
+
+        // Normalise missing edge/slot values.
+        let default = self.default_edge.unwrap_or(Edge::Right);
+        let mut used: Vec<(Edge, usize)> = Vec::new();
+        for g in self.groups.iter_mut() {
+            let e = g.edge.unwrap_or(default);
+            g.edge = Some(e);
+            let slot = match g.slot {
+                Some(s) if !used.contains(&(e, s)) => s,
+                _ => (0..).find(|s| !used.contains(&(e, *s))).unwrap_or(0),
+            };
+            g.slot = Some(slot);
+            used.push((e, slot));
+        }
+        self.groups
+            .sort_by_key(|g| (g.edge.unwrap_or(default) as u8, g.slot.unwrap_or(0)));
+    }
+
+    fn next_slot(&self, edge: Edge) -> usize {
+        self.groups
+            .iter()
+            .filter(|g| g.edge.unwrap_or(self.default_edge.unwrap_or(Edge::Right)) == edge)
+            .filter_map(|g| g.slot)
+            .max()
+            .map(|m| m + 1)
+            .unwrap_or(0)
+    }
+}
 
 pub fn work_area() -> RECT {
     let mut r = RECT::default();
@@ -33,103 +187,108 @@ pub fn work_area() -> RECT {
         let _ = SystemParametersInfoW(
             SPI_GETWORKAREA,
             0,
-            Some(&mut r as *mut RECT as *mut c_void),
+            Some(&mut r as *mut RECT as *mut std::ffi::c_void),
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         );
     }
     r
 }
 
-/// Invisible hover strip, in screen coordinates.
-pub fn strip_rect() -> RECT {
-    let wa = work_area();
-    let w = wa.right - wa.left;
-    let h = wa.bottom - wa.top;
-    let t = STRIP_THICKNESS;
+pub fn is_vertical(edge: Edge) -> bool {
+    matches!(edge, Edge::Right | Edge::Left)
+}
 
-    match EDGE {
+/// Screen rect of the tab handle for `slot` on `edge`.
+pub fn tab_rect(edge: Edge, slot: usize) -> RECT {
+    let wa = work_area();
+    let i = slot as i32;
+    match edge {
         Edge::Right => RECT {
-            left: wa.right - t,
-            top: wa.top + (h - STRIP_LENGTH) / 2,
+            left: wa.right - TAB_THICK,
+            top: wa.top + TAB_START + i * (TAB_LONG + TAB_GAP),
             right: wa.right,
-            bottom: wa.top + (h + STRIP_LENGTH) / 2,
+            bottom: wa.top + TAB_START + i * (TAB_LONG + TAB_GAP) + TAB_LONG,
         },
         Edge::Left => RECT {
             left: wa.left,
-            top: wa.top + (h - STRIP_LENGTH) / 2,
-            right: wa.left + t,
-            bottom: wa.top + (h + STRIP_LENGTH) / 2,
+            top: wa.top + TAB_START + i * (TAB_LONG + TAB_GAP),
+            right: wa.left + TAB_THICK,
+            bottom: wa.top + TAB_START + i * (TAB_LONG + TAB_GAP) + TAB_LONG,
         },
         Edge::Bottom => RECT {
-            left: wa.left + (w - STRIP_LENGTH) / 2,
-            top: wa.bottom - t,
-            right: wa.left + (w + STRIP_LENGTH) / 2,
+            left: wa.left + TAB_START + i * (TAB_LONG + TAB_GAP),
+            top: wa.bottom - TAB_THICK,
+            right: wa.left + TAB_START + i * (TAB_LONG + TAB_GAP) + TAB_LONG,
             bottom: wa.bottom,
         },
         Edge::Top => RECT {
-            left: wa.left + (w - STRIP_LENGTH) / 2,
+            left: wa.left + TAB_START + i * (TAB_LONG + TAB_GAP),
             top: wa.top,
-            right: wa.left + (w + STRIP_LENGTH) / 2,
-            bottom: wa.top + t,
+            right: wa.left + TAB_START + i * (TAB_LONG + TAB_GAP) + TAB_LONG,
+            bottom: wa.top + TAB_THICK,
         },
     }
 }
 
-/// Where the expanded panel sits when open, in screen coordinates.
-pub fn panel_rect() -> RECT {
+pub fn panel_size(items: usize) -> (i32, i32) {
+    let rows = ((items.max(1) as i32) + PANEL_COLS - 1) / PANEL_COLS;
     let wa = work_area();
-    let w = wa.right - wa.left;
-    let h = wa.bottom - wa.top;
-
-    match EDGE {
-        Edge::Right => {
-            let pw = 430.min(w - 40);
-            let ph = 540.min(h - 80);
-            RECT {
-                left: wa.right - pw,
-                top: wa.top + (h - ph) / 2,
-                right: wa.right,
-                bottom: wa.top + (h + ph) / 2,
-            }
-        }
-        Edge::Left => {
-            let pw = 430.min(w - 40);
-            let ph = 540.min(h - 80);
-            RECT {
-                left: wa.left,
-                top: wa.top + (h - ph) / 2,
-                right: wa.left + pw,
-                bottom: wa.top + (h + ph) / 2,
-            }
-        }
-        Edge::Bottom => {
-            let pw = 640.min(w - 40);
-            let ph = 400.min(h - 80);
-            RECT {
-                left: wa.left + (w - pw) / 2,
-                top: wa.bottom - ph - 6,
-                right: wa.left + (w + pw) / 2,
-                bottom: wa.bottom - 6,
-            }
-        }
-        Edge::Top => {
-            let pw = 640.min(w - 40);
-            let ph = 400.min(h - 80);
-            RECT {
-                left: wa.left + (w - pw) / 2,
-                top: wa.top + 6,
-                right: wa.left + (w + pw) / 2,
-                bottom: wa.top + ph + 6,
-            }
-        }
-    }
+    let w = PANEL_COLS * CELL_W + PANEL_PAD * 2;
+    let h = (PANEL_HEADER + rows * CELL_H + PANEL_PAD)
+        .min(wa.bottom - wa.top - 90)
+        .max(PANEL_HEADER + CELL_H + PANEL_PAD);
+    (w, h)
 }
 
-pub fn panel_dir() -> &'static str {
-    match EDGE {
-        Edge::Right => "right",
-        Edge::Left => "left",
-        Edge::Bottom => "bottom",
-        Edge::Top => "top",
+/// Panel sits next to its tab, clamped inside the work area.
+pub fn panel_rect(edge: Edge, tab: RECT, size: (i32, i32)) -> RECT {
+    let wa = work_area();
+    let (w, h) = size;
+    let mut r = match edge {
+        Edge::Right => RECT {
+            left: tab.left - w - 8,
+            top: tab.top - 24,
+            right: tab.left - 8,
+            bottom: tab.top - 24 + h,
+        },
+        Edge::Left => RECT {
+            left: tab.right + 8,
+            top: tab.top - 24,
+            right: tab.right + 8 + w,
+            bottom: tab.top - 24 + h,
+        },
+        Edge::Bottom => RECT {
+            left: tab.left - w / 2 + TAB_LONG / 2,
+            top: tab.top - h - 8,
+            right: tab.left - w / 2 + TAB_LONG / 2 + w,
+            bottom: tab.top - 8,
+        },
+        Edge::Top => RECT {
+            left: tab.left - w / 2 + TAB_LONG / 2,
+            top: tab.bottom + 8,
+            right: tab.left - w / 2 + TAB_LONG / 2 + w,
+            bottom: tab.bottom + 8 + h,
+        },
+    };
+    if r.left < wa.left + 4 {
+        let d = wa.left + 4 - r.left;
+        r.left += d;
+        r.right += d;
     }
+    if r.right > wa.right - 4 {
+        let d = r.right - (wa.right - 4);
+        r.left -= d;
+        r.right -= d;
+    }
+    if r.top < wa.top + 4 {
+        let d = wa.top + 4 - r.top;
+        r.top += d;
+        r.bottom += d;
+    }
+    if r.bottom > wa.bottom - 4 {
+        let d = r.bottom - (wa.bottom - 4);
+        r.top -= d;
+        r.bottom -= d;
+    }
+    r
 }

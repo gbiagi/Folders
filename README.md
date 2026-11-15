@@ -1,20 +1,34 @@
 # Folders
 
-Desktop groups for Windows: your desktop folders become tabs that stay hidden
-until you need them.
+Desktop groups for Windows. Your shortcuts stop covering the wallpaper: each
+group becomes a tab attached to a screen edge, and the group's panel only
+appears while you are using it.
 
-Status: **phase 0 spike** — it validates the risky part (living on the Windows
-desktop), not the product yet.
+![Three tabs on the right edge, Tools panel open](docs/groups-desktop.png)
 
-## What works right now
+Status: **phase 1** — real groups, tabs, panels, icons and launching work.
+Create/rename/reorder, drag & drop, tray and autostart are still ahead.
 
-- A panel is attached to the desktop window tree (`Progman`), so it draws above
-  the wallpaper and above the desktop icons, and stays behind normal windows.
-- A 2 px invisible strip on the right edge of the screen reveals the panel on
-  hover. Moving away hides it again. No polling, no global mouse hook.
-- `Ctrl+Alt+Space` toggles the panel, `Ctrl+Alt+Q` quits (no tray icon yet).
-- Measured: ~10 MB working set, ~0 % idle CPU, ~0.7 s from launch to first
-  window (console startup included).
+## How it works
+
+- **Groups are real folders.** Every subfolder of the groups root becomes a
+  group; the panel lists what is inside. Nothing is hidden inside the app, so
+  uninstalling loses nothing and you can manage the same folders in Explorer.
+- The root defaults to `%USERPROFILE%\Groups` and is created on first run. It is
+  deliberately outside `%USERPROFILE%\Desktop` so the groups never show up as
+  desktop icons.
+- Every group gets a **tab** (`38 × 116 px`) on its edge. Several groups on the
+  same edge stack vertically with `slot` order.
+- Hovering a tab opens that group's **panel** next to it; leaving the tab and
+  the panel hides it again after 300 ms. Only one panel is open at a time.
+- Clicking an icon launches it with `ShellExecuteEx` (`.lnk` files, `.url`,
+  `.exe`, folders, documents).
+- Tabs and panels are **children of the desktop** (`Progman` or the `WorkerW`
+  that hosts `SHELLDLL_DefView`), so they sit above the wallpaper and desktop
+  icons but below normal windows. They never float over games or fullscreen
+  video.
+
+![Panel detail](docs/groups-panel.png)
 
 ## Run
 
@@ -28,54 +42,100 @@ or, if `cargo` is not on PATH:
 & "$env:USERPROFILE\.cargo\bin\cargo.exe" run --release
 ```
 
-The app is a console program on purpose: it prints what it attached to and any
-Win32 error.
+The release binary is a GUI app (no console). Set `FOLDERS_LOG=1` to append
+diagnostics to `%APPDATA%\Folders\folders.log`, and `FOLDERS_DEBUG=1` for more
+detail. Only one instance runs; a second one exits immediately.
 
-## Test it
+## Using it
 
-1. Move the cursor to the **right edge** of the screen, vertically centred.
-   The panel should slide in from the edge.
-2. Move away. After ~260 ms it hides.
-3. Press `Win+D` (or show the desktop). The panel must stay on the desktop,
-   above the icons.
-4. Open/maximize any window: the panel must be covered by it.
-5. `Ctrl+Alt+Space`, then `Ctrl+Alt+Q`.
+| Action | Result |
+|---|---|
+| Hover a tab | Opens that group's panel |
+| Move away | Panel hides after ~300 ms |
+| Click a tab | Toggles the panel |
+| Click an icon | Launches it |
+| `Ctrl+Alt+Space` | Toggle the first group |
+| `Ctrl+Alt+H` | Hide all panels |
+| `Ctrl+Alt+Q` | Quit (no tray icon yet) |
 
-## Change the edge
+The desktop is not hijacked: the normal icons stay where they are, and tabs are
+only visible while the desktop is showing. Press `Win+D` to get to them, exactly
+like any other desktop content.
 
-`src/config.rs`:
+## Configuration
 
-```rust
-pub const EDGE: Edge = Edge::Right; // Right | Left | Bottom | Top
-pub const STRIP_LENGTH: i32 = 320;  // length of the hot strip
+`%APPDATA%\Folders\config.json`, regenerated on every start:
+
+```json
+{
+  "root": "C:\\Users\\me\\Groups",
+  "default_edge": "right",
+  "groups": [
+    { "folder": "Games", "edge": "right", "slot": 0 },
+    { "folder": "Tools", "edge": "right", "slot": 1 },
+    { "folder": "Work",  "edge": "right", "slot": 2 }
+  ]
+}
 ```
 
-The `Bottom` edge sits just above the taskbar, which is why the first test uses
-the right edge.
+- `root` — folder whose subfolders are the groups.
+- `default_edge` — `right` | `left` | `bottom` | `top`, used for new groups.
+- `groups[]` — `folder` name plus its anchor. `edge`/`slot` are filled in
+  automatically; edit them by hand to move a group to another edge. Two groups
+  on the same edge with different slots stack along it.
 
-## Where this is going
+The files in a group are re-scanned when its folder changes on disk (mtime
+check on hover) and at least once per process start. Hidden entries are
+skipped; `.lnk` and `.url` extensions are trimmed like the desktop does.
+Group **folders** are only discovered at startup for now.
+
+## Performance
+
+Measured on Windows 10 22H2, three groups:
+
+| Metric | Value |
+|---|---|
+| Binary | ~235 KB |
+| Working set | ~17 MB (~6 MB private) |
+| Idle CPU over 10 s | 0.000 s |
+| Threads / handles | 6 / ~311 |
+
+There is no render loop, no polling of the mouse and no global hooks: paint
+only happens on `WM_PAINT`, hover state comes from per-window `WM_MOUSEMOVE`.
+The single timer is a 2 s watchdog that checks whether the desktop host moved.
+
+## Limitations
+
+- Windows must show the desktop (`Win+D`) for the tabs to be visible. That is
+  the price of not being a topmost overlay.
+- Placement uses the primary monitor work area; multi-monitor anchors are still
+  on the roadmap.
+- No drag & drop, context menu, renaming, reordering or icon cache on disk yet.
+- A folder created while the app is running appears after a restart.
+- Icons come from the shell image list at 48 px (32 px fallback); per-monitor
+  DPI scaling for the panel is basic.
+
+## Roadmap
 
 | Phase | Content |
 |---|---|
-| 1 | Real groups: scan a root folder, tabs, icons, icon cache |
-| 2 | Create/rename/reorder groups, drag & drop, launch, shell menu, tray, autostart |
+| ✅ 0 | Prove that a window can live on the desktop (Win+D, explorer restart) |
+| ✅ 1 | Groups from a root folder, per-group tabs and panels, icon grid, launch |
+| 2 | Create/rename/reorder groups, drag & drop, shell context menu, tray, autostart |
 | 3 | Optional "hide desktop icons" mode with a guaranteed restore |
-| 4 | One floating group per screen area, each with its own anchor |
+| 4 | One group per screen area, each with its own anchor; Direct2D icons |
 
-Groups will be **real folders** (default: subfolders of `%USERPROFILE%\Desktop`),
-so nothing is hidden inside the app and uninstalling loses nothing.
+## Development notes
 
-## Notes for the next phase
-
-- The panel is a `WS_POPUP` window that is `SetParent`-ed to `Progman` and then
-  given `WS_CHILD`. Creating it directly as a `WS_CHILD` of a foreign process
-  fails with `ERROR_MOD_NOT_FOUND`.
-- Coordinates are converted from screen space to parent-client space with
-  `ClientToScreen(parent)`; `Progman` starts at `(-1440,-1025)` on multi-monitor
-  setups, so this subtraction is required.
-- `HWND_TOP` inside `Progman` puts the panel above `SHELLDLL_DefView` (verified
-  by walking the child z-order).
-- The panel is a layered window (`LWA_ALPHA`) with a rounded window region.
-  Direct2D replaces this in phase 1 for per-pixel alpha and cached icon blits.
-- If `explorer.exe` restarts, the panel dies with it; `panel::ensure()` recreates
-  it on the next hover because it checks `IsWindow` first.
+- Build: `cargo build --release`. Release profile is `lto = "fat"`,
+  `codegen-units = 1`, `panic = "abort"`, `opt-level = "s"`, `strip = true`.
+- A window cannot be created directly as `WS_CHILD` of a shell-owned parent
+  (`ERROR_MOD_NOT_FOUND`). Create it as `WS_POPUP`, `SetParent` it, then swap the
+  styles (see `desktop::attach`).
+- Coordinates are converted with `ClientToScreen(parent)`: `Progman`'s client
+  origin is not `(0,0)` on multi-monitor setups.
+- The z-order must be fixed **after** showing a child: `SetWindowPos(HWND_TOP)`
+  on a hidden window does not carry over to the visible state.
+- `SHELLDLL_DefView` moves between `Progman` and a top-level `WorkerW` (Win+D,
+  wallpaper changes), so the 2 s watchdog compares the current host with the one
+  we attached to and rebuilds the windows when it differs.

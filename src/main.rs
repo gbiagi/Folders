@@ -1,112 +1,61 @@
-//! Phase 0 spike: a panel that lives on the Windows desktop.
-//!
-//! Validates the only risky part of the whole project:
-//!   * can we attach a window to the desktop tree?
-//!   * is it above the wallpaper and the icons, below normal windows?
-//!   * does it survive Win+D, DPI changes and an explorer.exe restart?
-//!   * can an edge strip reveal it without polling or global hooks?
-//!
-//! Hotkeys: Ctrl+Alt+Space = toggle, Ctrl+Alt+Q = quit.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+//! Folders: desktop groups for Windows.
+//!
+//! Every subfolder of the configured root becomes a group. Each group gets a
+//! tab handle anchored to a screen edge and its own panel window. Both live in
+//! the desktop window tree (`Progman`), so they only show up when the desktop
+//! does and never float above games or fullscreen video.
+//!
+//! Hotkeys: Ctrl+Alt+Space = first group, Ctrl+Alt+Q = quit.
+
+/// Log one line when `FOLDERS_LOG` is set (release builds have no console).
+#[macro_export]
+macro_rules! log {
+    ($($arg:tt)*) => {
+        $crate::logging::line(format_args!($($arg)*))
+    };
+}
+
+mod app;
 mod config;
 mod desktop;
+mod groups;
+mod icons;
+mod logging;
 mod panel;
-mod strip;
+mod render;
+mod shell;
+mod tab;
+mod util;
 
-use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_CONTROL};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetCursorPos, GetMessageW, GetWindowRect, KillTimer, LoadCursorW, MSG,
-    PostQuitMessage, RegisterClassW, SetTimer, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    IDC_ARROW, SW_HIDE, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, LoadCursorW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HMENU,
+    IDC_ARROW, MSG, SW_HIDE, WM_DISPLAYCHANGE, WM_HOTKEY, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_POPUP,
 };
 
-pub static PANEL: AtomicIsize = AtomicIsize::new(0);
-pub static STRIP: AtomicIsize = AtomicIsize::new(0);
-pub static INFO: Mutex<String> = Mutex::new(String::new());
+use crate::app::App;
 
-pub fn panel_hwnd() -> HWND {
-    HWND(PANEL.load(Ordering::Relaxed) as *mut core::ffi::c_void)
-}
-
-pub fn strip_hwnd() -> HWND {
-    HWND(STRIP.load(Ordering::Relaxed) as *mut core::ffi::c_void)
-}
-
-pub fn set_panel(h: HWND) {
-    PANEL.store(h.0 as isize, Ordering::Relaxed);
-}
-
-pub fn set_strip(h: HWND) {
-    STRIP.store(h.0 as isize, Ordering::Relaxed);
-}
+/// Broadcast by explorer.exe when it (re)starts: our windows die with it.
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 pub fn instance() -> HINSTANCE {
     unsafe { HINSTANCE(GetModuleHandleW(None).expect("GetModuleHandleW").0) }
-}
-
-/// Arm a one-shot hide check. Called on mouse-leave from either window.
-pub fn arm_hide_timer() {
-    let p = panel_hwnd();
-    if desktop::alive(p) {
-        unsafe {
-            SetTimer(p, 2, 260, None);
-        }
-    }
-}
-
-pub fn kill_hide_timer() {
-    let p = panel_hwnd();
-    if desktop::alive(p) {
-        unsafe {
-            let _ = KillTimer(p, 2);
-        }
-    }
-}
-
-/// Timer fires 260ms after the cursor left a window: hide only if it is not
-/// over the panel or the strip (moving strip -> panel must not flicker).
-pub fn maybe_hide() {
-    let p = panel_hwnd();
-    if !desktop::alive(p) {
-        return;
-    }
-    unsafe {
-        let _ = KillTimer(p, 2);
-    }
-
-    let mut pt = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut pt);
-    }
-
-    let over_panel = point_in_window(p, pt);
-    let over_strip = point_in_window(strip_hwnd(), pt);
-
-    if !over_panel && !over_strip {
-        unsafe {
-            let _ = ShowWindow(p, SW_HIDE);
-        }
-        println!("panel hidden");
-    }
-}
-
-fn point_in_window(h: HWND, pt: POINT) -> bool {
-    if !desktop::alive(h) {
-        return false;
-    }
-    let mut r = windows::Win32::Foundation::RECT::default();
-    if unsafe { GetWindowRect(h, &mut r) }.is_err() {
-        return false;
-    }
-    pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
 }
 
 fn register_class(
@@ -128,33 +77,118 @@ fn register_class(
     unsafe { RegisterClassW(&wc) != 0 }
 }
 
+/// Hidden window that owns the global hotkeys.
+unsafe extern "system" fn hotkey_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_HOTKEY => {
+            match wp.0 as i32 {
+                1 => {
+                    let _ = app::try_with(|a| a.toggle(0));
+                }
+                3 => {
+                    let _ = app::try_with(|a| a.hide_all());
+                }
+                2 => PostQuitMessage(0),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == 1 => {
+            // Cheap desktop-integrity watchdog (every 2 s, a few API calls).
+            app::check_host();
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            // Monitors changed: tabs are placed from the current work area.
+            let _ = app::try_with(|a| {
+                let n = a.groups.len();
+                for i in 0..n {
+                    tab::reposition(a, i);
+                }
+            });
+            LRESULT(0)
+        }
+        m if m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
+            app::respawn();
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
 fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
-        if !register_class(w!("FoldersSpikePanel"), panel::wndproc) {
-            eprintln!("RegisterClassW(panel) failed");
+        // Single instance: a second copy would duplicate every tab.
+        let mutex = CreateMutexW(None, false, w!("Local\\FoldersApp"));
+        match mutex {
+            Ok(m) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    crate::log!("Folders is already running");
+                    return;
+                }
+                Box::leak(Box::new(m)); // hold it for the process lifetime
+            }
+            Err(e) => crate::log!("CreateMutexW failed: {e:?}"),
         }
-        if !register_class(w!("FoldersSpikeStrip"), strip::wndproc) {
-            eprintln!("RegisterClassW(strip) failed");
+
+        if !register_class(w!("FoldersTab"), tab::wndproc) {
+            crate::log!("RegisterClassW(FoldersTab) failed");
         }
+        if !register_class(w!("FoldersPanel"), panel::wndproc) {
+            crate::log!("RegisterClassW(FoldersPanel) failed");
+        }
+        if !register_class(w!("FoldersHotkey"), hotkey_proc) {
+            crate::log!("RegisterClassW(FoldersHotkey) failed");
+        }
+
+        let cfg = config::Config::load();
+        crate::log!("root           : {}", cfg.root);
+        crate::log!("groups         : {}", cfg.groups.len());
 
         let host = desktop::find_host();
-        println!("desktop host   : {}", host.source);
-        println!("parent class   : {}", desktop::class_of(host.parent));
-        println!("parent client  : {:?}", desktop::client_size(host.parent));
-        println!("panel rect     : {:?}", config::panel_rect());
-        println!("strip rect     : {:?}", config::strip_rect());
+        crate::log!("desktop host   : {}", host.source);
 
-        if strip::create().is_none() {
-            eprintln!("could not create the edge strip");
-            PostQuitMessage(1);
+        let mut app = App::new(cfg);
+        app.host = host.parent;
+        app::init(app);
+        app::create_tabs();
+
+        TASKBAR_CREATED.store(
+            RegisterWindowMessageW(w!("TaskbarCreated")),
+            Ordering::Relaxed,
+        );
+
+        // Hotkeys need a window to receive WM_HOTKEY; it stays hidden.
+        let hk = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("FoldersHotkey"),
+            w!("Folders"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            HWND::default(),
+            HMENU::default(),
+            instance(),
+            None,
+        );
+        match hk {
+            Ok(h) => {
+                let _ = RegisterHotKey(h, 1, MOD_CONTROL | MOD_ALT, b' ' as u32);
+                let _ = RegisterHotKey(h, 2, MOD_CONTROL | MOD_ALT, b'Q' as u32);
+                let _ = RegisterHotKey(h, 3, MOD_CONTROL | MOD_ALT, b'H' as u32);
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(h, 1, 2000, None);
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(h, SW_HIDE);
+            }
+            Err(e) => crate::log!("hotkey window failed: {e:?}"),
         }
-        if !panel::ensure() {
-            eprintln!("could not create the panel");
-        }
+
         if std::env::var("FOLDERS_SHOW").is_ok() {
-            panel::show();
+            let _ = app::try_with(|a| a.show(0));
         }
 
         let mut msg = MSG::default();
@@ -163,13 +197,4 @@ fn main() {
             DispatchMessageW(&msg);
         }
     }
-}
-
-/// Log a line to the console and remember a note for the panel face.
-pub fn note(line: impl AsRef<str>) {
-    println!("{}", line.as_ref());
-}
-
-pub fn color(r: u8, g: u8, b: u8) -> COLORREF {
-    COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
