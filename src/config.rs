@@ -6,16 +6,18 @@
 //! {
 //!   "root": "C:\\Users\\me\\Groups",
 //!   "default_edge": "right",
+//!   "autostart": false,
 //!   "groups": [
-//!     { "folder": "Work",  "edge": "right", "slot": 0 },
-//!     { "folder": "Games", "edge": "right", "slot": 1 }
+//!     { "folder": "Work",  "edge": "right", "slot": 0, "anchor": null },
+//!     { "folder": "Games", "edge": "right", "slot": 1,
+//!       "anchor": { "x": 1200, "y": 300 } }
 //!   ]
 //! }
 //! ```
 //!
 //! Every subfolder of `root` becomes a group automatically; the file only
-//! stores where each one is anchored. Slots stack along an edge, so two groups
-//! can live on the same side.
+//! stores where each one lives. Docked groups stack along an edge by `slot`;
+//! a group with an `anchor` is free-floating at that work-area offset.
 
 use std::fs;
 use std::path::PathBuf;
@@ -37,6 +39,14 @@ pub enum Edge {
     Top,
 }
 
+/// Free tab position, stored as an offset from the work-area top-left so that
+/// changes in monitor size or taskbar height keep the tab on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Anchor {
+    pub x: i32,
+    pub y: i32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GroupCfg {
     pub folder: String,
@@ -44,6 +54,9 @@ pub struct GroupCfg {
     pub edge: Option<Edge>,
     #[serde(default)]
     pub slot: Option<usize>,
+    /// `null` = docked to `edge` at `slot`; set = free position.
+    #[serde(default)]
+    pub anchor: Option<Anchor>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -51,6 +64,8 @@ pub struct Config {
     pub root: String,
     #[serde(default)]
     pub default_edge: Option<Edge>,
+    #[serde(default)]
+    pub autostart: bool,
     #[serde(default)]
     pub groups: Vec<GroupCfg>,
 }
@@ -71,6 +86,7 @@ impl Default for Config {
         Config {
             root: default_root().display().to_string(),
             default_edge: Some(Edge::Right),
+            autostart: false,
             groups: Vec::new(),
         }
     }
@@ -150,6 +166,7 @@ impl Config {
                 folder: name,
                 edge: Some(edge),
                 slot: Some(slot),
+                anchor: None,
             });
         }
 
@@ -230,6 +247,64 @@ pub fn tab_rect(edge: Edge, slot: usize) -> RECT {
     }
 }
 
+/// Screen rect of a freely anchored tab, clamped to the work area.
+pub fn anchored_rect(a: Anchor) -> RECT {
+    let wa = work_area();
+    let max_x = (wa.right - TAB_THICK).max(wa.left);
+    let max_y = (wa.bottom - TAB_LONG).max(wa.top);
+    let x = (wa.left + a.x).clamp(wa.left, max_x);
+    let y = (wa.top + a.y).clamp(wa.top, max_y);
+    RECT {
+        left: x,
+        top: y,
+        right: x + TAB_THICK,
+        bottom: y + TAB_LONG,
+    }
+}
+
+/// Anchor for a tab whose screen rect is `r` (used after dragging).
+pub fn anchor_of(r: RECT) -> Anchor {
+    let wa = work_area();
+    let max_x = (wa.right - wa.left - TAB_THICK).max(0);
+    let max_y = (wa.bottom - wa.top - TAB_LONG).max(0);
+    Anchor {
+        x: (r.left - wa.left).clamp(0, max_x),
+        y: (r.top - wa.top).clamp(0, max_y),
+    }
+}
+
+/// Keep a rect inside the work area, moving it as little as possible.
+pub fn clamp_rect(mut r: RECT) -> RECT {
+    let wa = work_area();
+    if r.right - r.left > wa.right - wa.left {
+        r.right = r.left + (wa.right - wa.left);
+    }
+    if r.bottom - r.top > wa.bottom - wa.top {
+        r.bottom = r.top + (wa.bottom - wa.top);
+    }
+    if r.left < wa.left + 4 {
+        let d = wa.left + 4 - r.left;
+        r.left += d;
+        r.right += d;
+    }
+    if r.right > wa.right - 4 {
+        let d = r.right - (wa.right - 4);
+        r.left -= d;
+        r.right -= d;
+    }
+    if r.top < wa.top + 4 {
+        let d = wa.top + 4 - r.top;
+        r.top += d;
+        r.bottom += d;
+    }
+    if r.bottom > wa.bottom - 4 {
+        let d = r.bottom - (wa.bottom - 4);
+        r.top -= d;
+        r.bottom -= d;
+    }
+    r
+}
+
 pub fn panel_size(items: usize) -> (i32, i32) {
     let rows = ((items.max(1) as i32) + PANEL_COLS - 1) / PANEL_COLS;
     let wa = work_area();
@@ -240,11 +315,50 @@ pub fn panel_size(items: usize) -> (i32, i32) {
     (w, h)
 }
 
-/// Panel sits next to its tab, clamped inside the work area.
-pub fn panel_rect(edge: Edge, tab: RECT, size: (i32, i32)) -> RECT {
+/// Panel next to a free tab: it opens towards the side with more room.
+pub fn panel_rect_free(tab: RECT, size: (i32, i32)) -> RECT {
     let wa = work_area();
     let (w, h) = size;
-    let mut r = match edge {
+    let cx = (tab.left + tab.right) / 2;
+    let cy = (tab.top + tab.bottom) / 2;
+    let room_left = cx - wa.left;
+    let room_right = wa.right - cx;
+    let room_top = cy - wa.top;
+    let room_bottom = wa.bottom - cy;
+
+    let r = if room_left.max(room_right) >= w + 12 {
+        let left = if room_left >= room_right {
+            tab.left - w - 8
+        } else {
+            tab.right + 8
+        };
+        RECT {
+            left,
+            top: tab.top - 24,
+            right: left + w,
+            bottom: tab.top - 24 + h,
+        }
+    } else {
+        let top = if room_bottom >= room_top {
+            tab.bottom + 8
+        } else {
+            tab.top - h - 8
+        };
+        let left = tab.left - (w - TAB_THICK) / 2;
+        RECT {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+        }
+    };
+    clamp_rect(r)
+}
+
+/// Panel sits next to its tab, clamped inside the work area.
+pub fn panel_rect(edge: Edge, tab: RECT, size: (i32, i32)) -> RECT {
+    let (w, h) = size;
+    let r = match edge {
         Edge::Right => RECT {
             left: tab.left - w - 8,
             top: tab.top - 24,
@@ -270,25 +384,5 @@ pub fn panel_rect(edge: Edge, tab: RECT, size: (i32, i32)) -> RECT {
             bottom: tab.bottom + 8 + h,
         },
     };
-    if r.left < wa.left + 4 {
-        let d = wa.left + 4 - r.left;
-        r.left += d;
-        r.right += d;
-    }
-    if r.right > wa.right - 4 {
-        let d = r.right - (wa.right - 4);
-        r.left -= d;
-        r.right -= d;
-    }
-    if r.top < wa.top + 4 {
-        let d = wa.top + 4 - r.top;
-        r.top += d;
-        r.bottom += d;
-    }
-    if r.bottom > wa.bottom - 4 {
-        let d = r.bottom - (wa.bottom - 4);
-        r.top -= d;
-        r.bottom -= d;
-    }
-    r
+    clamp_rect(r)
 }

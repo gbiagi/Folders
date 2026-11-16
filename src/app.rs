@@ -7,12 +7,18 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HWND, POINT, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetWindowRect, IsWindowVisible, ShowWindow, SW_HIDE,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetForegroundWindow, GetWindowRect,
+    IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, TrackPopupMenu, HMENU,
+    MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, SW_HIDE, TPM_LEFTALIGN,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN,
 };
 
-use crate::config::{self, Config, Edge, CELL_H, CELL_W, PANEL_COLS, PANEL_HEADER, PANEL_PAD};
+use crate::config::{
+    self, Anchor, Config, Edge, CELL_H, CELL_W, PANEL_COLS, PANEL_HEADER, PANEL_PAD,
+};
 use crate::groups::{self, Item};
 use crate::{desktop, icons, panel, shell, tab};
 
@@ -21,6 +27,8 @@ pub struct Group {
     pub dir: PathBuf,
     pub edge: Edge,
     pub slot: usize,
+    /// Free position; `None` means docked to `edge` at `slot`.
+    pub anchor: Option<Anchor>,
     pub tab: HWND,
     pub panel: HWND,
     pub items: Vec<Item>,
@@ -30,8 +38,19 @@ pub struct Group {
 
 impl Group {
     pub fn tab_rect(&self) -> RECT {
-        config::tab_rect(self.edge, self.slot)
+        match self.anchor {
+            Some(a) => config::anchored_rect(a),
+            None => config::tab_rect(self.edge, self.slot),
+        }
     }
+}
+
+/// An in-progress tab drag (moving a group to a free position).
+pub struct Drag {
+    pub idx: usize,
+    pub start: POINT,
+    pub grab: POINT,
+    pub moved: bool,
 }
 
 #[allow(dead_code)] // cfg is kept for later write-back of group edits
@@ -43,6 +62,9 @@ pub struct App {
     pub hover: Option<(usize, usize)>,
     pub hover_tab: Option<usize>,
     pub host: HWND,
+    /// Hidden window that owns the hotkeys and the popup menus.
+    pub main: HWND,
+    pub drag: Option<Drag>,
 }
 
 thread_local! {
@@ -79,6 +101,7 @@ impl App {
                 dir,
                 edge: g.edge.unwrap_or(Edge::Right),
                 slot: g.slot.unwrap_or(0),
+                anchor: g.anchor,
                 tab: HWND::default(),
                 panel: HWND::default(),
                 items: Vec::new(),
@@ -94,6 +117,8 @@ impl App {
             hover: None,
             hover_tab: None,
             host: HWND::default(),
+            main: HWND::default(),
+            drag: None,
         }
     }
 
@@ -159,7 +184,11 @@ impl App {
 
         let tab = self.groups[idx].tab_rect();
         let size = config::panel_size(self.groups[idx].items.len());
-        let rect = config::panel_rect(self.groups[idx].edge, tab, size);
+        let rect = if self.groups[idx].anchor.is_some() {
+            config::panel_rect_free(tab, size)
+        } else {
+            config::panel_rect(self.groups[idx].edge, tab, size)
+        };
         let h = self.groups[idx].panel;
         unsafe {
             let _ = ShowWindow(
@@ -290,6 +319,398 @@ impl App {
         }
         self.hide(idx);
     }
+
+    // ---- group management -------------------------------------------
+
+    /// Write the in-memory groups back to `config.json`.
+    fn save(&mut self) {
+        self.cfg.groups = self
+            .groups
+            .iter()
+            .map(|g| config::GroupCfg {
+                folder: g.name.clone(),
+                edge: Some(g.edge),
+                slot: Some(g.slot),
+                anchor: g.anchor,
+            })
+            .collect();
+        self.cfg.save();
+    }
+
+    fn next_slot(&self, edge: Edge) -> usize {
+        self.groups
+            .iter()
+            .filter(|g| g.edge == edge)
+            .map(|g| g.slot)
+            .max()
+            .map(|m| m + 1)
+            .unwrap_or(0)
+    }
+
+    /// Create `<root>\<name>` on disk plus a tab for it.
+    pub fn create_group(&mut self, name: &str) -> Result<usize, String> {
+        let name = name.trim();
+        validate_name(name)?;
+        let dir = self.cfg.root_path().join(name);
+        if dir.exists() {
+            return Err("A folder with that name already exists".to_string());
+        }
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            return Err(format!("Could not create the folder: {e}"));
+        }
+
+        let edge = self.cfg.default_edge.unwrap_or(Edge::Right);
+        let slot = self.next_slot(edge);
+        self.groups.push(Group {
+            name: name.to_string(),
+            dir,
+            edge,
+            slot,
+            anchor: None,
+            tab: HWND::default(),
+            panel: HWND::default(),
+            items: Vec::new(),
+            loaded: false,
+            stamp: None,
+        });
+        let idx = self.groups.len() - 1;
+        if let Some(h) = tab::create(self, idx) {
+            self.groups[idx].tab = h;
+        }
+        self.save();
+        crate::log!("group created: {name}");
+        Ok(idx)
+    }
+
+    pub fn rename_group(&mut self, idx: usize, name: &str) -> Result<(), String> {
+        if idx >= self.groups.len() {
+            return Err("Group not found".to_string());
+        }
+        let name = name.trim();
+        if name == self.groups[idx].name {
+            return Ok(());
+        }
+        validate_name(name)?;
+        let dir = self.cfg.root_path().join(name);
+        if dir.exists() {
+            return Err("A folder with that name already exists".to_string());
+        }
+
+        let old = self.groups[idx].dir.clone();
+        if let Err(e) = std::fs::rename(&old, &dir) {
+            return Err(format!("Could not rename the folder: {e}"));
+        }
+        self.groups[idx].name = name.to_string();
+        self.groups[idx].dir = dir;
+        self.groups[idx].loaded = false;
+        unsafe {
+            let _ =
+                windows::Win32::Graphics::Gdi::InvalidateRect(self.groups[idx].tab, None, false);
+        }
+        self.save();
+        crate::log!("group renamed: {} -> {name}", old.display());
+        Ok(())
+    }
+
+    /// Swap this group's slot with its neighbour on the same edge.
+    pub fn move_group(&mut self, idx: usize, delta: i32) {
+        if idx >= self.groups.len() {
+            return;
+        }
+        let edge = self.groups[idx].edge;
+        let mut same: Vec<usize> = (0..self.groups.len())
+            .filter(|&i| self.groups[i].edge == edge)
+            .collect();
+        same.sort_by_key(|&i| self.groups[i].slot);
+        let pos = match same.iter().position(|&i| i == idx) {
+            Some(p) => p as i32,
+            None => return,
+        };
+        let other_pos = pos + delta;
+        if other_pos < 0 || other_pos as usize >= same.len() {
+            return;
+        }
+        let other = same[other_pos as usize];
+
+        self.hide(idx);
+        self.hide(other);
+        let slot = self.groups[idx].slot;
+        self.groups[idx].slot = self.groups[other].slot;
+        self.groups[other].slot = slot;
+        tab::reposition(self, idx);
+        tab::reposition(self, other);
+        self.save();
+        crate::log!("group {} moved {delta:+}", self.groups[idx].name);
+    }
+
+    /// Put a group back on an edge, clearing its free position.
+    pub fn dock(&mut self, idx: usize, edge: Edge) {
+        if idx >= self.groups.len() {
+            return;
+        }
+        self.hide(idx);
+        self.groups[idx].edge = edge;
+        self.groups[idx].anchor = None;
+        self.groups[idx].slot = self.next_slot(edge);
+        tab::reposition(self, idx);
+        unsafe {
+            let _ =
+                windows::Win32::Graphics::Gdi::InvalidateRect(self.groups[idx].tab, None, false);
+        }
+        self.save();
+        crate::log!("group {} docked to {edge:?}", self.groups[idx].name);
+    }
+
+    /// Move a group to a free position (work-area offset).
+    pub fn place_free(&mut self, idx: usize, anchor: Anchor) {
+        if idx >= self.groups.len() {
+            return;
+        }
+        self.groups[idx].anchor = Some(anchor);
+        unsafe {
+            let _ =
+                windows::Win32::Graphics::Gdi::InvalidateRect(self.groups[idx].tab, None, false);
+        }
+        tab::reposition(self, idx);
+        self.save();
+    }
+
+    // ---- tab dragging -----------------------------------------------
+
+    pub fn drag_begin(&mut self, idx: usize) {
+        if idx >= self.groups.len() {
+            return;
+        }
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let r = self.groups[idx].tab_rect();
+        self.drag = Some(Drag {
+            idx,
+            start: pt,
+            grab: POINT {
+                x: pt.x - r.left,
+                y: pt.y - r.top,
+            },
+            moved: false,
+        });
+    }
+
+    pub fn drag_move(&mut self) {
+        let (idx, grab, start, was_moved) = match &self.drag {
+            Some(d) => (d.idx, d.grab, d.start, d.moved),
+            None => return,
+        };
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let moved = was_moved || (pt.x - start.x).abs() + (pt.y - start.y).abs() > 3;
+        if moved && !was_moved {
+            self.hide(idx);
+            self.hover_tab = None;
+        }
+        if let Some(d) = self.drag.as_mut() {
+            d.moved = moved;
+        }
+        if !moved {
+            return;
+        }
+        let rect = RECT {
+            left: pt.x - grab.x,
+            top: pt.y - grab.y,
+            right: pt.x - grab.x + config::TAB_THICK,
+            bottom: pt.y - grab.y + config::TAB_LONG,
+        };
+        desktop::place(self.groups[idx].tab, rect, 14);
+    }
+
+    /// Finish a drag; true when the tab actually moved.
+    pub fn drag_end(&mut self) -> bool {
+        let d = match self.drag.take() {
+            Some(d) => d,
+            None => return false,
+        };
+        if !d.moved {
+            return false;
+        }
+        let r = window_rect(self.groups[d.idx].tab);
+        let a = config::anchor_of(r);
+        let name = self.groups[d.idx].name.clone();
+        self.place_free(d.idx, a);
+        crate::log!("group {name} free at {},{}", a.x, a.y);
+        true
+    }
+
+    pub fn drag_cancel(&mut self) {
+        if let Some(d) = self.drag.take() {
+            tab::reposition(self, d.idx);
+        }
+    }
+
+    // ---- context menu -----------------------------------------------
+
+    pub fn menu_state(&self, idx: usize) -> Option<MenuState> {
+        let g = self.groups.get(idx)?;
+        let edge = g.edge;
+        let mut same: Vec<usize> = (0..self.groups.len())
+            .filter(|&i| self.groups[i].edge == edge)
+            .collect();
+        same.sort_by_key(|&i| self.groups[i].slot);
+        let pos = same.iter().position(|&i| i == idx).unwrap_or(0);
+        Some(MenuState {
+            edge,
+            anchored: g.anchor.is_some(),
+            can_up: pos > 0,
+            can_down: pos + 1 < same.len(),
+        })
+    }
+}
+
+/// What the tab context menu needs to know; copied out so the menu can be
+/// shown without holding the `RefCell` borrow (menus run a nested loop).
+pub struct MenuState {
+    pub edge: Edge,
+    pub anchored: bool,
+    pub can_up: bool,
+    pub can_down: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum MenuCmd {
+    NewGroup,
+    Rename,
+    MoveUp,
+    MoveDown,
+    Dock(Edge),
+}
+
+const MENU_NEW: usize = 10;
+const MENU_RENAME: usize = 11;
+const MENU_UP: usize = 12;
+const MENU_DOWN: usize = 13;
+const MENU_DOCK_RIGHT: usize = 20;
+const MENU_DOCK_LEFT: usize = 21;
+const MENU_DOCK_TOP: usize = 22;
+const MENU_DOCK_BOTTOM: usize = 23;
+
+/// Show the tab context menu at the cursor. Must be called without a borrow.
+pub fn show_menu(owner: HWND, st: &MenuState) -> Option<MenuCmd> {
+    fn add(menu: HMENU, id: usize, label: &str, extra: MENU_ITEM_FLAGS) {
+        let w = crate::util::wide_str(label);
+        unsafe {
+            let _ = AppendMenuW(menu, MF_STRING | extra, id, PCWSTR(w.as_ptr()));
+        }
+    }
+    fn sep(menu: HMENU) {
+        unsafe {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
+    }
+    fn check(on: bool) -> MENU_ITEM_FLAGS {
+        if on {
+            MF_CHECKED
+        } else {
+            MENU_ITEM_FLAGS(0)
+        }
+    }
+    fn gray(on: bool) -> MENU_ITEM_FLAGS {
+        if on {
+            MENU_ITEM_FLAGS(0)
+        } else {
+            MF_GRAYED
+        }
+    }
+
+    unsafe {
+        let menu = match CreatePopupMenu() {
+            Ok(m) => m,
+            Err(_) => return None,
+        };
+        add(menu, MENU_NEW, "New group...", MENU_ITEM_FLAGS(0));
+        add(menu, MENU_RENAME, "Rename...", MENU_ITEM_FLAGS(0));
+        sep(menu);
+        add(menu, MENU_UP, "Move up", gray(st.can_up));
+        add(menu, MENU_DOWN, "Move down", gray(st.can_down));
+        sep(menu);
+        add(
+            menu,
+            MENU_DOCK_RIGHT,
+            "Dock right",
+            check(!st.anchored && st.edge == Edge::Right),
+        );
+        add(
+            menu,
+            MENU_DOCK_LEFT,
+            "Dock left",
+            check(!st.anchored && st.edge == Edge::Left),
+        );
+        add(
+            menu,
+            MENU_DOCK_TOP,
+            "Dock top",
+            check(!st.anchored && st.edge == Edge::Top),
+        );
+        add(
+            menu,
+            MENU_DOCK_BOTTOM,
+            "Dock bottom",
+            check(!st.anchored && st.edge == Edge::Bottom),
+        );
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let prev = GetForegroundWindow();
+        let _ = SetForegroundWindow(owner);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN,
+            pt.x,
+            pt.y,
+            0,
+            owner,
+            None,
+        )
+        .0;
+        // The classic popup-menu dance: without this the menu can stick around.
+        let _ = PostMessageW(owner, 0, WPARAM(0), windows::Win32::Foundation::LPARAM(0));
+        let _ = DestroyMenu(menu);
+        // Give focus back to whatever had it (normally the desktop), otherwise
+        // hover would stop reaching the tabs after the first menu.
+        if !prev.is_invalid() && prev != owner {
+            let _ = SetForegroundWindow(prev);
+        }
+
+        match cmd as usize {
+            MENU_NEW => Some(MenuCmd::NewGroup),
+            MENU_RENAME => Some(MenuCmd::Rename),
+            MENU_UP => Some(MenuCmd::MoveUp),
+            MENU_DOWN => Some(MenuCmd::MoveDown),
+            MENU_DOCK_RIGHT => Some(MenuCmd::Dock(Edge::Right)),
+            MENU_DOCK_LEFT => Some(MenuCmd::Dock(Edge::Left)),
+            MENU_DOCK_TOP => Some(MenuCmd::Dock(Edge::Top)),
+            MENU_DOCK_BOTTOM => Some(MenuCmd::Dock(Edge::Bottom)),
+            _ => None,
+        }
+    }
+}
+
+/// Reject names that the file system cannot store as one folder.
+pub fn validate_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("The name cannot be empty".to_string());
+    }
+    if name.chars().count() > 64 {
+        return Err("The name is too long".to_string());
+    }
+    if name == "." || name == ".." {
+        return Err("That name is reserved".to_string());
+    }
+    if name.chars().any(|c| "\\/:*?\"<>|".contains(c)) {
+        return Err("A name cannot contain \\ / : * ? \" < > |".to_string());
+    }
+    Ok(())
 }
 
 pub fn point_in(r: RECT, p: POINT) -> bool {
@@ -338,6 +759,7 @@ pub fn respawn() {
         a.open = None;
         a.hover = None;
         a.hover_tab = None;
+        a.drag = None;
     });
     create_tabs();
     crate::log!("desktop host now {}; tabs recreated", host.source);

@@ -24,8 +24,10 @@ mod groups;
 mod icons;
 mod logging;
 mod panel;
+mod prompt;
 mod render;
 mod shell;
+mod startup;
 mod tab;
 mod util;
 
@@ -143,10 +145,15 @@ fn main() {
         if !register_class(w!("FoldersHotkey"), hotkey_proc) {
             crate::log!("RegisterClassW(FoldersHotkey) failed");
         }
+        if !register_class(w!("FoldersPrompt"), prompt::wndproc) {
+            crate::log!("RegisterClassW(FoldersPrompt) failed");
+        }
 
         let cfg = config::Config::load();
         crate::log!("root           : {}", cfg.root);
         crate::log!("groups         : {}", cfg.groups.len());
+
+        startup::apply(cfg.autostart);
 
         let host = desktop::find_host();
         crate::log!("desktop host   : {}", host.source);
@@ -183,6 +190,7 @@ fn main() {
                 let _ = RegisterHotKey(h, 3, MOD_CONTROL | MOD_ALT, b'H' as u32);
                 let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(h, 1, 2000, None);
                 let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(h, SW_HIDE);
+                let _ = app::try_with(|a| a.main = h);
             }
             Err(e) => crate::log!("hotkey window failed: {e:?}"),
         }
