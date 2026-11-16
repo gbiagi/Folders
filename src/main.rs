@@ -20,6 +20,7 @@ macro_rules! log {
 mod app;
 mod config;
 mod desktop;
+mod edit;
 mod groups;
 mod icons;
 mod logging;
@@ -147,6 +148,9 @@ fn main() {
         }
         if !register_class(w!("FoldersPrompt"), prompt::wndproc) {
             crate::log!("RegisterClassW(FoldersPrompt) failed");
+        }
+        if !register_class(w!("FoldersEdit"), edit::wndproc) {
+            crate::log!("RegisterClassW(FoldersEdit) failed");
         }
 
         let cfg = config::Config::load();

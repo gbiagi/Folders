@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetForegroundWindow, GetWindowRect,
     IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, TrackPopupMenu, HMENU,
@@ -20,7 +20,7 @@ use crate::config::{
     self, Anchor, Config, Edge, CELL_H, CELL_W, PANEL_COLS, PANEL_HEADER, PANEL_PAD,
 };
 use crate::groups::{self, Item};
-use crate::{desktop, icons, panel, shell, tab};
+use crate::{desktop, icons, panel, render, shell, tab};
 
 pub struct Group {
     pub name: String,
@@ -29,6 +29,10 @@ pub struct Group {
     pub slot: usize,
     /// Free position; `None` means docked to `edge` at `slot`.
     pub anchor: Option<Anchor>,
+    /// Opacity of the collapsed tab, in percent.
+    pub opacity: u8,
+    /// Explicit tab accent; `None` means the slot palette decides.
+    pub color: Option<COLORREF>,
     pub tab: HWND,
     pub panel: HWND,
     pub items: Vec<Item>,
@@ -42,6 +46,25 @@ impl Group {
             Some(a) => config::anchored_rect(a),
             None => config::tab_rect(self.edge, self.slot),
         }
+    }
+
+    /// Docked tabs follow their edge; free tabs are horizontal unless they sit
+    /// against the left or right screen edge.
+    pub fn vertical(&self) -> bool {
+        match self.anchor {
+            Some(a) => config::free_is_vertical(a),
+            None => config::is_vertical(self.edge),
+        }
+    }
+
+    pub fn accent(&self) -> COLORREF {
+        self.color.unwrap_or_else(|| render::accent(self.slot))
+    }
+
+    /// Layered-window alpha for the collapsed state.
+    pub fn alpha(&self) -> u8 {
+        let pct = self.opacity.clamp(config::MIN_OPACITY, config::MAX_OPACITY) as u16;
+        (pct * 255 / 100) as u8
     }
 }
 
@@ -102,6 +125,11 @@ impl App {
                 edge: g.edge.unwrap_or(Edge::Right),
                 slot: g.slot.unwrap_or(0),
                 anchor: g.anchor,
+                opacity: g
+                    .opacity
+                    .unwrap_or(config::DEFAULT_OPACITY)
+                    .clamp(config::MIN_OPACITY, config::MAX_OPACITY),
+                color: g.color.as_deref().and_then(config::parse_hex),
                 tab: HWND::default(),
                 panel: HWND::default(),
                 items: Vec::new(),
@@ -332,6 +360,8 @@ impl App {
                 edge: Some(g.edge),
                 slot: Some(g.slot),
                 anchor: g.anchor,
+                opacity: (g.opacity != config::DEFAULT_OPACITY).then_some(g.opacity),
+                color: g.color.map(config::hex_of),
             })
             .collect();
         self.cfg.save();
@@ -367,6 +397,8 @@ impl App {
             edge,
             slot,
             anchor: None,
+            opacity: config::DEFAULT_OPACITY,
+            color: None,
             tab: HWND::default(),
             panel: HWND::default(),
             items: Vec::new(),
@@ -382,33 +414,48 @@ impl App {
         Ok(idx)
     }
 
-    pub fn rename_group(&mut self, idx: usize, name: &str) -> Result<(), String> {
+    /// Apply the editor: rename the folder when the name changed, plus the
+    /// collapsed-opacity and accent-colour settings.
+    pub fn edit_group(
+        &mut self,
+        idx: usize,
+        name: &str,
+        opacity: u8,
+        color: Option<COLORREF>,
+    ) -> Result<(), String> {
         if idx >= self.groups.len() {
             return Err("Group not found".to_string());
         }
         let name = name.trim();
-        if name == self.groups[idx].name {
-            return Ok(());
-        }
         validate_name(name)?;
-        let dir = self.cfg.root_path().join(name);
-        if dir.exists() {
-            return Err("A folder with that name already exists".to_string());
+
+        if name != self.groups[idx].name {
+            let dir = self.cfg.root_path().join(name);
+            if dir.exists() {
+                return Err("A folder with that name already exists".to_string());
+            }
+            let old = self.groups[idx].dir.clone();
+            if let Err(e) = std::fs::rename(&old, &dir) {
+                return Err(format!("Could not rename the folder: {e}"));
+            }
+            self.groups[idx].name = name.to_string();
+            self.groups[idx].dir = dir;
+            self.groups[idx].loaded = false;
+            crate::log!("group renamed: {} -> {name}", old.display());
         }
 
-        let old = self.groups[idx].dir.clone();
-        if let Err(e) = std::fs::rename(&old, &dir) {
-            return Err(format!("Could not rename the folder: {e}"));
-        }
-        self.groups[idx].name = name.to_string();
-        self.groups[idx].dir = dir;
-        self.groups[idx].loaded = false;
-        unsafe {
-            let _ =
-                windows::Win32::Graphics::Gdi::InvalidateRect(self.groups[idx].tab, None, false);
-        }
+        self.groups[idx].opacity = opacity.clamp(config::MIN_OPACITY, config::MAX_OPACITY);
+        self.groups[idx].color = color;
+        tab::restyle(self, idx);
         self.save();
-        crate::log!("group renamed: {} -> {name}", old.display());
+        crate::log!(
+            "group {}: opacity {}%, colour {}",
+            self.groups[idx].name,
+            self.groups[idx].opacity,
+            color
+                .map(config::hex_of)
+                .unwrap_or_else(|| "auto".to_string())
+        );
         Ok(())
     }
 
@@ -517,11 +564,12 @@ impl App {
         if !moved {
             return;
         }
+        let (w, h) = config::tab_size(self.groups[idx].vertical());
         let rect = RECT {
             left: pt.x - grab.x,
             top: pt.y - grab.y,
-            right: pt.x - grab.x + config::TAB_THICK,
-            bottom: pt.y - grab.y + config::TAB_LONG,
+            right: pt.x - grab.x + w,
+            bottom: pt.y - grab.y + h,
         };
         desktop::place(self.groups[idx].tab, rect, 14);
     }
@@ -536,10 +584,16 @@ impl App {
             return false;
         }
         let r = window_rect(self.groups[d.idx].tab);
-        let a = config::anchor_of(r);
+        let a = config::drop_anchor(r);
         let name = self.groups[d.idx].name.clone();
+        let vertical = config::free_is_vertical(a);
         self.place_free(d.idx, a);
-        crate::log!("group {name} free at {},{}", a.x, a.y);
+        crate::log!(
+            "group {name} free at {},{}{}",
+            a.x,
+            a.y,
+            if vertical { " (vertical)" } else { "" }
+        );
         true
     }
 
@@ -580,14 +634,14 @@ pub struct MenuState {
 #[derive(Clone, Copy, Debug)]
 pub enum MenuCmd {
     NewGroup,
-    Rename,
+    Edit,
     MoveUp,
     MoveDown,
     Dock(Edge),
 }
 
 const MENU_NEW: usize = 10;
-const MENU_RENAME: usize = 11;
+const MENU_EDIT: usize = 11;
 const MENU_UP: usize = 12;
 const MENU_DOWN: usize = 13;
 const MENU_DOCK_RIGHT: usize = 20;
@@ -629,7 +683,7 @@ pub fn show_menu(owner: HWND, st: &MenuState) -> Option<MenuCmd> {
             Err(_) => return None,
         };
         add(menu, MENU_NEW, "New group...", MENU_ITEM_FLAGS(0));
-        add(menu, MENU_RENAME, "Rename...", MENU_ITEM_FLAGS(0));
+        add(menu, MENU_EDIT, "Edit...", MENU_ITEM_FLAGS(0));
         sep(menu);
         add(menu, MENU_UP, "Move up", gray(st.can_up));
         add(menu, MENU_DOWN, "Move down", gray(st.can_down));
@@ -684,7 +738,7 @@ pub fn show_menu(owner: HWND, st: &MenuState) -> Option<MenuCmd> {
 
         match cmd as usize {
             MENU_NEW => Some(MenuCmd::NewGroup),
-            MENU_RENAME => Some(MenuCmd::Rename),
+            MENU_EDIT => Some(MenuCmd::Edit),
             MENU_UP => Some(MenuCmd::MoveUp),
             MENU_DOWN => Some(MenuCmd::MoveDown),
             MENU_DOCK_RIGHT => Some(MenuCmd::Dock(Edge::Right)),

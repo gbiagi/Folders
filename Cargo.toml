@@ -3,6 +3,9 @@ name = "folders"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.77"
+description = "Desktop groups for Windows: folders become tabs that reveal their icons on hover"
+license = "MIT"
+readme = "README.md"
 
 [dependencies]
 windows = { version = "0.58", features = [

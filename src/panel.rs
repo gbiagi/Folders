@@ -138,7 +138,7 @@ fn paint(app: &App, hwnd: HWND) {
     }
     let g = &app.groups[idx];
     let items = &g.items;
-    let accent = render::accent(g.slot);
+    let accent = g.accent();
 
     unsafe {
         let mut ps = PAINTSTRUCT::default();

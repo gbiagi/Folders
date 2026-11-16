@@ -8,9 +8,10 @@
 //!   "default_edge": "right",
 //!   "autostart": false,
 //!   "groups": [
-//!     { "folder": "Work",  "edge": "right", "slot": 0, "anchor": null },
+//!     { "folder": "Work",  "edge": "right", "slot": 0, "anchor": null,
+//!       "opacity": 75, "color": null },
 //!     { "folder": "Games", "edge": "right", "slot": 1,
-//!       "anchor": { "x": 1200, "y": 300 } }
+//!       "anchor": { "x": 1200, "y": 300 }, "opacity": 60, "color": "#E8B23D" }
 //!   ]
 //! }
 //! ```
@@ -18,12 +19,16 @@
 //! Every subfolder of `root` becomes a group automatically; the file only
 //! stores where each one lives. Docked groups stack along an edge by `slot`;
 //! a group with an `anchor` is free-floating at that work-area offset.
+//!
+//! A free tab is horizontal by default. It turns vertical (and snaps flush) when
+//! dropped against the left or right edge of the work area; that is derived from
+//! `anchor`, so no screen state has to be tracked.
 
 use std::fs;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
@@ -57,6 +62,12 @@ pub struct GroupCfg {
     /// `null` = docked to `edge` at `slot`; set = free position.
     #[serde(default)]
     pub anchor: Option<Anchor>,
+    /// Opacity of the collapsed tab, 30..100 percent. `null` = default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<u8>,
+    /// Tab accent colour as `#rrggbb`. `null` = derived from the slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -74,6 +85,14 @@ pub const TAB_THICK: i32 = 38; // vertical tabs: width / horizontal tabs: height
 pub const TAB_LONG: i32 = 116; // vertical tabs: height / horizontal tabs: width
 pub const TAB_GAP: i32 = 10;
 pub const TAB_START: i32 = 96; // distance from the top/left of the work area
+
+/// How close to the left/right edge a dropped tab has to be to stand vertical.
+pub const EDGE_SNAP: i32 = 48;
+
+/// Opacity of a collapsed tab, in percent, unless the group overrides it.
+pub const DEFAULT_OPACITY: u8 = 75;
+pub const MIN_OPACITY: u8 = 30;
+pub const MAX_OPACITY: u8 = 100;
 
 pub const PANEL_COLS: i32 = 4;
 pub const CELL_W: i32 = 84;
@@ -167,6 +186,8 @@ impl Config {
                 edge: Some(edge),
                 slot: Some(slot),
                 anchor: None,
+                opacity: None,
+                color: None,
             });
         }
 
@@ -211,8 +232,51 @@ pub fn work_area() -> RECT {
     r
 }
 
+/// Parse a `#rrggbb` colour (the `#` is optional) into a `COLORREF`.
+pub fn parse_hex(s: &str) -> Option<COLORREF> {
+    let s = s.trim().trim_start_matches('#');
+    if s.len() != 6 {
+        return None;
+    }
+    let v = u32::from_str_radix(s, 16).ok()?;
+    let (r, g, b) = (
+        ((v >> 16) & 0xFF) as u32,
+        ((v >> 8) & 0xFF) as u32,
+        (v & 0xFF) as u32,
+    );
+    Some(COLORREF(r | (g << 8) | (b << 16)))
+}
+
+/// `#rrggbb` for a `COLORREF`.
+pub fn hex_of(c: COLORREF) -> String {
+    format!(
+        "#{:02X}{:02X}{:02X}",
+        c.0 & 0xFF,
+        (c.0 >> 8) & 0xFF,
+        (c.0 >> 16) & 0xFF
+    )
+}
+
 pub fn is_vertical(edge: Edge) -> bool {
     matches!(edge, Edge::Right | Edge::Left)
+}
+
+/// Width and height of a tab handle in the given orientation.
+pub fn tab_size(vertical: bool) -> (i32, i32) {
+    if vertical {
+        (TAB_THICK, TAB_LONG)
+    } else {
+        (TAB_LONG, TAB_THICK)
+    }
+}
+
+/// True when a free tab at `a.x` (work-area offset) belongs against a vertical
+/// edge. The zone is measured with the long side, so a horizontal tab touching
+/// the edge counts as well.
+pub fn free_is_vertical(a: Anchor) -> bool {
+    let wa = work_area();
+    let width = wa.right - wa.left;
+    a.x <= EDGE_SNAP || a.x + TAB_LONG >= width - EDGE_SNAP
 }
 
 /// Screen rect of the tab handle for `slot` on `edge`.
@@ -250,26 +314,40 @@ pub fn tab_rect(edge: Edge, slot: usize) -> RECT {
 /// Screen rect of a freely anchored tab, clamped to the work area.
 pub fn anchored_rect(a: Anchor) -> RECT {
     let wa = work_area();
-    let max_x = (wa.right - TAB_THICK).max(wa.left);
-    let max_y = (wa.bottom - TAB_LONG).max(wa.top);
+    let (w, h) = tab_size(free_is_vertical(a));
+    let max_x = (wa.right - w).max(wa.left);
+    let max_y = (wa.bottom - h).max(wa.top);
     let x = (wa.left + a.x).clamp(wa.left, max_x);
     let y = (wa.top + a.y).clamp(wa.top, max_y);
     RECT {
         left: x,
         top: y,
-        right: x + TAB_THICK,
-        bottom: y + TAB_LONG,
+        right: x + w,
+        bottom: y + h,
     }
 }
 
-/// Anchor for a tab whose screen rect is `r` (used after dragging).
-pub fn anchor_of(r: RECT) -> Anchor {
+/// Anchor for a tab dropped as screen rect `r`.
+///
+/// A drop against the left or right work-area edge snaps flush and becomes
+/// vertical; anywhere else the tab stays horizontal where it was dropped.
+/// Pure arithmetic on the final mouse position: nothing is polled.
+pub fn drop_anchor(r: RECT) -> Anchor {
     let wa = work_area();
-    let max_x = (wa.right - wa.left - TAB_THICK).max(0);
-    let max_y = (wa.bottom - wa.top - TAB_LONG).max(0);
+    let width = wa.right - wa.left;
+    let height = wa.bottom - wa.top;
+    let mut x = r.left - wa.left;
+    let y = r.top - wa.top;
+
+    let vertical = x <= EDGE_SNAP || x + TAB_LONG >= width - EDGE_SNAP;
+    if vertical {
+        x = if x <= EDGE_SNAP { 0 } else { width - TAB_THICK };
+    }
+
+    let (w, h) = tab_size(vertical);
     Anchor {
-        x: (r.left - wa.left).clamp(0, max_x),
-        y: (r.top - wa.top).clamp(0, max_y),
+        x: x.clamp(0, (width - w).max(0)),
+        y: y.clamp(0, (height - h).max(0)),
     }
 }
 
@@ -344,7 +422,7 @@ pub fn panel_rect_free(tab: RECT, size: (i32, i32)) -> RECT {
         } else {
             tab.top - h - 8
         };
-        let left = tab.left - (w - TAB_THICK) / 2;
+        let left = tab.left - (w - (tab.right - tab.left)) / 2;
         RECT {
             left,
             top,
