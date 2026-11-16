@@ -172,7 +172,7 @@ The single timer is a 2 s watchdog that checks whether the desktop host moved.
 | ✅ 0 | Prove that a window can live on the desktop (Win+D, explorer restart) |
 | ✅ 1 | Groups from a root folder, per-group tabs and panels, icon grid, launch |
 | ✅ 2 | Create/rename/reorder groups, free tab anchoring, autostart flag |
-| ✅ 3 | Tab orientation on drag, group editor (name, opacity, colour), MIT licence |
+| ✅ 3 | Tab orientation on drag, group editor (name, opacity, colour), Commons Clause licence |
 | 4 | Drag & drop between groups, shell context menu, tray icon with autostart toggle |
 | 5 | Optional "hide desktop icons" mode with a guaranteed restore |
 | 6 | Per-monitor work areas; Direct2D icons and DPI-crisp rendering |
@@ -210,4 +210,10 @@ The single timer is a 2 s watchdog that checks whether the desktop host moved.
 
 ## License
 
-[MIT](LICENSE) © 2026 Geanfranco Biagi.
+MIT with the [Commons Clause](https://commonsclause.com) condition — see
+[LICENSE](LICENSE). © 2026 Geanfranco Biagi.
+
+You can use, modify and redistribute the software, including inside a company,
+but you may not **sell** it or offer a product or paid service whose value comes
+mainly from it (hosting, support contracts, repackaging). This is a
+*source-available* licence, not an OSI-approved open-source one.
