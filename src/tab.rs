@@ -7,7 +7,8 @@
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, DT_CENTER, DT_SINGLELINE, DT_VCENTER, HDC, PAINTSTRUCT,
+    BeginPaint, CreateRectRgn, CreateRoundRectRgn, EndPaint, InvalidateRect, SetWindowRgn,
+    DT_CENTER, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC, PAINTSTRUCT,
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -20,8 +21,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONUP, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
-use crate::app::{self, App, MenuCmd};
-use crate::config::{is_vertical, Edge};
+use crate::app::{self, App, Group, MenuCmd};
+use crate::config::{self, Align, Edge, TabStyle};
 use crate::prompt;
 use crate::render::{self, text_at, text_in, with_font};
 use crate::{desktop, edit};
@@ -65,7 +66,10 @@ pub fn create(app: &mut App, idx: usize) -> Option<HWND> {
         let _ = SetLayeredWindowAttributes(h, COLORREF(0), app.groups[idx].alpha(), LWA_ALPHA);
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
     }
-    crate::desktop::place(h, r, 14);
+    // `place` rounds nothing for tabs (`radius = 0`); the silhouette comes from
+    // the group style and has to be applied after the window has its size.
+    crate::desktop::place(h, r, 0);
+    apply_shape(h, &app.groups[idx].style);
     Some(h)
 }
 
@@ -79,7 +83,9 @@ pub fn reposition(app: &mut App, idx: usize) {
         return;
     }
     let r = app.groups[idx].tab_rect();
-    crate::desktop::place(h, r, 14);
+    crate::desktop::place(h, r, 0);
+    // The size may have changed (rotation when docking), so the region is rebuilt.
+    apply_shape(h, &app.groups[idx].style);
 }
 
 pub fn set_alpha(h: HWND, alpha: u8) {
@@ -88,7 +94,24 @@ pub fn set_alpha(h: HWND, alpha: u8) {
     }
 }
 
-/// Re-apply per-group opacity and colour after an edit.
+/// Clip a tab window to the shape chosen in the editor. The region is window
+/// relative, so it survives moves and display changes.
+pub fn apply_shape(h: HWND, style: &TabStyle) {
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = GetClientRect(h, &mut rc);
+        let (w, ht) = (rc.right.max(1), rc.bottom.max(1));
+        let radius = style.radius(w, ht);
+        let rgn = if radius > 0 {
+            CreateRoundRectRgn(0, 0, w + 1, ht + 1, radius * 2, radius * 2)
+        } else {
+            CreateRectRgn(0, 0, w + 1, ht + 1)
+        };
+        let _ = SetWindowRgn(h, rgn, true);
+    }
+}
+
+/// Re-apply per-group opacity, shape and colour after an edit.
 pub fn restyle(app: &App, idx: usize) {
     let g = match app.groups.get(idx) {
         Some(g) => g,
@@ -103,6 +126,7 @@ pub fn restyle(app: &App, idx: usize) {
         g.alpha()
     };
     set_alpha(g.tab, alpha);
+    apply_shape(g.tab, &g.style);
     unsafe {
         let _ = InvalidateRect(g.tab, None, false);
         if app.open == Some(idx) && desktop::alive(g.panel) {
@@ -223,13 +247,14 @@ fn new_group() {
     }
 }
 
-/// Open the editor: name, collapsed opacity and tab colour.
+/// Open the editor: name, opacity, colour and tab shape/typography.
 fn edit_group(idx: usize) {
     let mut values = match app::try_with(|a| {
         a.groups.get(idx).map(|g| edit::Values {
             name: g.name.clone(),
             opacity: g.opacity,
             color: g.color,
+            style: g.style.clone(),
         })
     })
     .flatten()
@@ -248,9 +273,16 @@ fn edit_group(idx: usize) {
             None => return,
         };
         values = res;
-        let applied =
-            app::try_with(|a| a.edit_group(idx, &values.name, values.opacity, values.color))
-                .unwrap_or(Err("Busy".to_string()));
+        let applied = app::try_with(|a| {
+            a.edit_group(
+                idx,
+                &values.name,
+                values.opacity,
+                values.color,
+                values.style.clone(),
+            )
+        })
+        .unwrap_or(Err("Busy".to_string()));
         match applied {
             Ok(()) => return,
             Err(e) => note = Some(e),
@@ -279,7 +311,6 @@ fn paint(app: &App, hwnd: HWND) {
         return;
     }
     let g = &app.groups[idx];
-    let hovered = app.hover_tab == Some(idx);
 
     unsafe {
         let mut ps = PAINTSTRUCT::default();
@@ -287,60 +318,111 @@ fn paint(app: &App, hwnd: HWND) {
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
 
-        let accent = g.accent();
-        let bg = if hovered {
-            render::rgb(38, 38, 44)
-        } else {
-            render::rgb(28, 28, 32)
-        };
-        render::fill(hdc, &rc, bg);
-
-        // Accent bar: on the inner border when docked, along the top when free.
-        let mut bar = rc;
-        if g.anchor.is_some() {
-            bar.bottom = rc.top + 4;
-        } else if is_vertical(g.edge) {
-            if g.edge == Edge::Right {
-                bar.right = rc.left + 4;
-            } else {
-                bar.left = rc.right - 4;
-            }
-        } else if g.edge == Edge::Bottom {
-            bar.top = rc.bottom - 4;
-        } else {
-            bar.bottom = rc.top + 4;
-        }
-        render::fill(hdc, &bar, accent);
-
-        draw_label(hdc, &rc, &g.name, g.vertical(), render::rgb(228, 228, 236));
+        paint_face(
+            hdc,
+            &rc,
+            &g.name,
+            g.accent(),
+            &g.style,
+            g.vertical(),
+            app.hover_tab == Some(idx),
+            bar_of(g),
+        );
 
         let _ = EndPaint(hwnd, &ps);
     }
 }
 
-fn draw_label(hdc: HDC, rc: &RECT, name: &str, vertical: bool, color: COLORREF) {
-    let pad = 10;
+/// Which side of the tab carries the accent strip.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Bar {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+pub fn bar_of(g: &Group) -> Bar {
+    if g.anchor.is_some() {
+        Bar::Top
+    } else if config::is_vertical(g.edge) {
+        if g.edge == Edge::Right {
+            Bar::Left
+        } else {
+            Bar::Right
+        }
+    } else if g.edge == Edge::Bottom {
+        Bar::Bottom
+    } else {
+        Bar::Top
+    }
+}
+
+/// Draw a tab handle. Shared by the real tab windows and the editor preview.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_face(
+    hdc: HDC,
+    rc: &RECT,
+    name: &str,
+    accent: COLORREF,
+    style: &TabStyle,
+    vertical: bool,
+    hovered: bool,
+    bar: Bar,
+) {
+    let bg = if hovered {
+        render::rgb(38, 38, 44)
+    } else {
+        render::rgb(28, 28, 32)
+    };
+    render::fill(hdc, rc, bg);
+
+    let mut strip = *rc;
+    match bar {
+        Bar::Top => strip.bottom = rc.top + 4,
+        Bar::Bottom => strip.top = rc.bottom - 4,
+        Bar::Left => strip.right = rc.left + 4,
+        Bar::Right => strip.left = rc.right - 4,
+    }
+    render::fill(hdc, &strip, accent);
+
+    draw_label(hdc, rc, name, style, vertical);
+}
+
+fn draw_label(hdc: HDC, rc: &RECT, name: &str, style: &TabStyle, vertical: bool) {
+    let pad = 8;
+    let weight = if style.bold { 600 } else { 400 };
+    let color = render::rgb(228, 228, 236);
+
     if vertical {
         // 900 = 90 degrees counter-clockwise: text runs bottom to top.
-        let f = render::font(13, 600, "Segoe UI", 900);
+        let f = render::font(style.size, weight, &style.font, 900);
         with_font(hdc, f, || {
-            let x = rc.left + 21;
-            let y = rc.bottom - pad;
+            let len = render::text_len(hdc, name);
+            let top = rc.top + pad;
+            let bottom = rc.bottom - pad;
+            let y = match style.align {
+                Align::Start => bottom,
+                Align::Center => (top + bottom + len) / 2,
+                Align::End => top + len,
+            };
+            // Column centre; the baseline sits a little right of it.
+            let x = rc.left + (rc.right - rc.left) / 2 + style.size / 4 - 1;
             text_at(hdc, name, x, y, color);
         });
     } else {
         let mut r = *rc;
         r.left += pad;
         r.right -= pad;
-        let f = render::font(13, 600, "Segoe UI", 0);
+        let fmt = match style.align {
+            Align::Start => DT_LEFT,
+            Align::Center => DT_CENTER,
+            Align::End => DT_RIGHT,
+        } | DT_SINGLELINE
+            | DT_VCENTER;
+        let f = render::font(style.size, weight, &style.font, 0);
         with_font(hdc, f, || {
-            text_in(
-                hdc,
-                name,
-                &mut r,
-                color,
-                DT_CENTER | DT_SINGLELINE | DT_VCENTER,
-            );
+            text_in(hdc, name, &mut r, color, fmt);
         });
     }
 }

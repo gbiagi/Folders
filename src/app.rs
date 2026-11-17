@@ -33,6 +33,8 @@ pub struct Group {
     pub opacity: u8,
     /// Explicit tab accent; `None` means the slot palette decides.
     pub color: Option<COLORREF>,
+    /// Shape, font, size and alignment of the tab handle.
+    pub style: config::TabStyle,
     pub tab: HWND,
     pub panel: HWND,
     pub items: Vec<Item>,
@@ -130,6 +132,7 @@ impl App {
                     .unwrap_or(config::DEFAULT_OPACITY)
                     .clamp(config::MIN_OPACITY, config::MAX_OPACITY),
                 color: g.color.as_deref().and_then(config::parse_hex),
+                style: g.style.clone().normalized(),
                 tab: HWND::default(),
                 panel: HWND::default(),
                 items: Vec::new(),
@@ -362,6 +365,7 @@ impl App {
                 anchor: g.anchor,
                 opacity: (g.opacity != config::DEFAULT_OPACITY).then_some(g.opacity),
                 color: g.color.map(config::hex_of),
+                style: g.style.clone(),
             })
             .collect();
         self.cfg.save();
@@ -399,6 +403,7 @@ impl App {
             anchor: None,
             opacity: config::DEFAULT_OPACITY,
             color: None,
+            style: config::TabStyle::default(),
             tab: HWND::default(),
             panel: HWND::default(),
             items: Vec::new(),
@@ -415,13 +420,14 @@ impl App {
     }
 
     /// Apply the editor: rename the folder when the name changed, plus the
-    /// collapsed-opacity and accent-colour settings.
+    /// tab style, collapsed-opacity and accent-colour settings.
     pub fn edit_group(
         &mut self,
         idx: usize,
         name: &str,
         opacity: u8,
         color: Option<COLORREF>,
+        style: config::TabStyle,
     ) -> Result<(), String> {
         if idx >= self.groups.len() {
             return Err("Group not found".to_string());
@@ -446,17 +452,39 @@ impl App {
 
         self.groups[idx].opacity = opacity.clamp(config::MIN_OPACITY, config::MAX_OPACITY);
         self.groups[idx].color = color;
+        self.groups[idx].style = style.normalized();
         tab::restyle(self, idx);
         self.save();
         crate::log!(
-            "group {}: opacity {}%, colour {}",
+            "group {}: opacity {}%, colour {}, {:?} {}{} {}px {:?}",
             self.groups[idx].name,
             self.groups[idx].opacity,
             color
                 .map(config::hex_of)
-                .unwrap_or_else(|| "auto".to_string())
+                .unwrap_or_else(|| "auto".to_string()),
+            self.groups[idx].style.shape,
+            self.groups[idx].style.font,
+            if self.groups[idx].style.bold {
+                " bold"
+            } else {
+                ""
+            },
+            self.groups[idx].style.size,
+            self.groups[idx].style.align,
         );
         Ok(())
+    }
+
+    pub fn autostart(&self) -> bool {
+        self.cfg.autostart
+    }
+
+    /// Toggle "start with Windows" from the tray menu.
+    pub fn set_autostart(&mut self, on: bool) {
+        self.cfg.autostart = on;
+        self.cfg.save();
+        crate::startup::apply(on);
+        crate::log!("autostart: {}", if on { "enabled" } else { "disabled" });
     }
 
     /// Swap this group's slot with its neighbour on the same edge.
@@ -571,7 +599,8 @@ impl App {
             right: pt.x - grab.x + w,
             bottom: pt.y - grab.y + h,
         };
-        desktop::place(self.groups[idx].tab, rect, 14);
+        desktop::place(self.groups[idx].tab, rect, 0);
+        tab::apply_shape(self.groups[idx].tab, &self.groups[idx].style);
     }
 
     /// Finish a drag; true when the tab actually moved.

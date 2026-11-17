@@ -4,11 +4,13 @@ Desktop groups for Windows. Your shortcuts stop covering the wallpaper: each
 group becomes a tab attached to a screen edge (or placed anywhere you like), and
 the group's panel only appears while you are using it.
 
-![Three tabs on the right edge, Tools panel open](docs/groups-desktop.png)
+![Tabs on the desktop: rounded, pill-shaped and docked](docs/groups-desktop.jpg)
 
-Status: **phase 3** — groups, tabs, panels, icons and launching work; tabs can be
-created, edited (name, colour, opacity), reordered and dragged anywhere on screen.
-Drag & drop, the tray icon and the shell context menu are still ahead.
+Status: **phase 4** — groups, tabs, panels, icons and launching work; every tab can
+be edited (name, colour, opacity, shape, font, size, weight, label position),
+reordered and dragged anywhere on screen, and a tray icon carries the global
+actions and the autostart switch. Drag & drop and the shell context menu are still
+ahead. It ships as a single portable exe for now — see [Packaging](#packaging).
 
 ## How it works
 
@@ -28,6 +30,13 @@ Drag & drop, the tray icon and the shell context menu are still ahead.
   anchor when the tab is painted, so nothing is polled or tracked.
 - Tabs can be recoloured and their collapsed opacity adjusted per group from the
   **Edit** window.
+- The same window **restyles the tab**: square, rounded or pill corners, four font
+  families, 9–18 px text, bold or regular, and the name pinned to the start, the
+  centre or the end of the tab. Overrides live in `style` and cost nothing at
+  runtime: the silhouette is a window region and the font is created per paint.
+- A **tray icon** shows that Folders is running and carries the few global
+  actions (show the first group, hide all panels, start with Windows, exit).
+  Left click toggles the first group, right click opens the menu.
 - Hovering a tab opens that group's **panel** next to it; leaving the tab and
   the panel hides it again after 300 ms. Only one panel is open at a time. A
   free tab opens its panel towards whichever side has more room.
@@ -53,8 +62,9 @@ or, if `cargo` is not on PATH:
 ```
 
 The release binary is a GUI app (no console). Set `FOLDERS_LOG=1` to append
-diagnostics to `%APPDATA%\Folders\folders.log`, and `FOLDERS_DEBUG=1` for more
-detail. Only one instance runs; a second one exits immediately.
+diagnostics to `folders.log` beside the config (`%APPDATA%\Folders`, or the exe's
+folder in portable mode), and `FOLDERS_DEBUG=1` for more detail. Only one
+instance runs; a second one exits immediately.
 
 ## Using it
 
@@ -68,14 +78,16 @@ detail. Only one instance runs; a second one exits immediately.
 | Right-click a tab | Group menu (see below) |
 | `Ctrl+Alt+Space` | Toggle the first group |
 | `Ctrl+Alt+H` | Hide all panels |
-| `Ctrl+Alt+Q` | Quit (no tray icon yet) |
+| `Ctrl+Alt+Q` | Quit |
+| Left-click the tray icon | Toggle the first group |
+| Right-click the tray icon | Tray menu (see below) |
 
 **Tab menu** (right-click a tab):
 
 | Item | Result |
 |---|---|
 | New group... | Prompts for a name, creates the folder and a tab for it |
-| Edit... | Opens the editor: rename, collapsed opacity, tab colour |
+| Edit... | Opens the editor: rename, collapsed opacity, tab colour, shape and typography |
 | Move up / Move down | Swaps the tab with its neighbour on the same edge |
 | Dock right / left / top / bottom | Puts the tab back on an edge, in slot order |
 
@@ -83,11 +95,17 @@ detail. Only one instance runs; a second one exits immediately.
 
 **Edit window** — the name is validated like the new-group prompt (and re-opens
 with the reason if it is rejected), the slider sets the opacity of the collapsed
-tab (30–100 %), and the swatches pick the tab colour. *Automatic* keeps the
-colour the slot palette assigns, and the preview chip always shows the current
-result.
+tab (30–100 %), and the swatches pick the tab colour. *Automatic* keeps the colour
+the slot palette assigns, and the preview chip always shows the current result.
 
-![Edit window](docs/groups-edit.png)
+The right half shapes the tab itself: **Shape** (`Square`, `Rounded`, `Pill`),
+**Font** (`Segoe UI`, `Arial`, `Consolas`, `Georgia`), **Text size** (9–18 px),
+**Weight** (bold on/off) and **Label position** (`Start`, `Center`, `End` along
+the tab's long side). The two previews are drawn by the same routine as the real
+tab, so a pill tab with Georgia 16 and a start-aligned label looks the same in the
+editor and on the desktop.
+
+![Edit window with both previews](docs/groups-edit.png)
 
 Names are validated (empty, `.`/`..`, `\/:*?"<>|`, more than 64 characters and
 existing folders are rejected, and the prompt or editor re-opens showing the
@@ -95,13 +113,32 @@ reason).
 
 ![New group prompt](docs/groups-prompt.png)
 
+**Tray icon** — a dark tile with the three palette bars. Windows files new tray
+icons in the overflow area, so click the `^` chevron to find it; you can drag it
+onto the taskbar to keep it beside the clock.
+
+| Item | Result |
+|---|---|
+| Show groups | Toggles the first group (same as `Ctrl+Alt+Space`) |
+| Hide all panels | Closes whichever panel is open (`Ctrl+Alt+H`) |
+| Start with Windows | Adds or removes the `Run` entry; the checkmark follows `autostart` |
+| Exit | Removes the icon and quits |
+
+![Tray menu](docs/groups-tray.png)
+
+The icon is generated at startup — 32 px, 4× supersampled, with alpha — so the
+build stays a single file. Swapping in a designed one later is a change inside
+`src/icon.rs` and nothing else.
+
 The desktop is not hijacked: the normal icons stay where they are, and tabs are
 only visible while the desktop is showing. Press `Win+D` to get to them, exactly
 like any other desktop content.
 
 ## Configuration
 
-`%APPDATA%\Folders\config.json`, regenerated whenever something changes:
+`%APPDATA%\Folders\config.json`, regenerated whenever something changes. If a
+file named `folders.portable` sits next to the exe, the same file lives beside
+the exe instead (see [Packaging](#packaging)).
 
 ```json
 {
@@ -112,7 +149,9 @@ like any other desktop content.
     { "folder": "Games", "edge": "right", "slot": 0, "anchor": null },
     { "folder": "Tools", "edge": "right", "slot": 1, "anchor": null },
     { "folder": "Work",  "edge": "right", "slot": 2,
-      "anchor": { "x": 982, "y": 342 } },
+      "anchor": { "x": 982, "y": 342 },
+      "style": { "shape": "pill", "font": "Georgia", "size": 16,
+                 "bold": false, "align": "start" } },
     { "folder": "3D",    "edge": "bottom", "slot": 3, "anchor": null,
       "opacity": 60, "color": "#5B8DEF" }
   ]
@@ -122,8 +161,8 @@ like any other desktop content.
 - `root` — folder whose subfolders are the groups.
 - `default_edge` — `right` | `left` | `bottom` | `top`, used for new groups.
 - `autostart` — write/remove the `Folders` value in
-  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` at startup. A tray toggle
-  will expose the same switch later.
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` at startup; the tray menu
+  toggles the same value.
 - `groups[]` — `folder` name plus its position. `anchor: null` means docked to
   `edge` at `slot`; an `anchor` is a work-area-relative offset (top-left of the
   tab) and survives monitor or taskbar changes by being clamped back on screen.
@@ -132,22 +171,57 @@ like any other desktop content.
   omitted while the default applies.
 - `color` — tab accent as `"#rrggbb"`; `null` (or omitted) uses the per-slot
   palette. The opened panel header uses the same colour.
+- `style` — tab look, omitted while everything is at its default:
+  - `shape`: `square` | `rounded` (default, 10 px corner) | `pill` (half the
+    short side);
+  - `font`: any installed family. The editor offers `Segoe UI` (default),
+    `Arial`, `Consolas` and `Georgia`; hand-edited names work too;
+  - `size`: `9`–`18` px, default `13`;
+  - `bold`: default `true`;
+  - `align`: `start` | `center` (default) | `end` along the tab's long side.
+    `start` is the top for vertical tabs and the leading edge for horizontal
+    ones.
+
+Values outside these ranges are clamped or replaced at load, so a hand-edited
+file never leaves the app in an unpaintable state.
 
 The files in a group are re-scanned when its folder changes on disk (mtime
 check on hover) and at least once per process start. Hidden entries are
 skipped; `.lnk` and `.url` extensions are trimmed like the desktop does.
 Group **folders** are only discovered at startup for now.
 
+## Packaging
+
+The build is a **single portable exe** (`target\release\folders.exe`, ~326 KB, no
+runtime, no installer). That is the recommended shape until the icon and the
+final look are settled:
+
+- **Portable now.** Copy the exe anywhere and run it. By default everything it
+  writes goes to `%APPDATA%\Folders` (config, log). To keep the config next to the
+  exe instead, create an empty file named `folders.portable` beside it: the whole
+  folder can then move on a USB stick or be deleted without leaving anything
+  behind. The autostart `Run` value is the only registry entry, and both the tray
+  toggle and the config can remove it.
+- **Installer later.** Once the icon and the final name are decided, the same exe
+  can be wrapped in Inno Setup or an MSI — Start-menu shortcut, optional
+  autostart, uninstall entry, stable install path — with no code changes. That is
+  also the right moment for a code-signing certificate, because unsigned
+  installers trip SmartScreen.
+
+To hand a build to someone today: `cargo build --release`, then zip
+`folders.exe` together with `README.md` and `LICENSE`.
+
 ## Performance
 
-Measured on Windows 10 22H2, three groups:
+Measured on Windows 10 22H2, four groups, the tray icon running and no panel
+open:
 
 | Metric | Value |
 |---|---|
-| Binary | ~286 KB |
-| Working set | ~17 MB (~6 MB private) |
+| Binary | ~326 KB |
+| Working set | ~11 MB (~3 MB private) |
 | Idle CPU over 10 s | 0.000 s |
-| Threads / handles | 6 / ~311 |
+| Threads / handles | 4 / ~184 |
 
 There is no render loop, no polling of the mouse and no global hooks: paint
 only happens on `WM_PAINT`, hover state comes from per-window `WM_MOUSEMOVE`.
@@ -159,11 +233,15 @@ The single timer is a 2 s watchdog that checks whether the desktop host moved.
   the price of not being a topmost overlay.
 - Layout uses the primary monitor work area; a tab dragged to another monitor
   snaps back to the primary. Per-monitor anchors are on the roadmap.
-- No drag & drop of files into groups, no shell context menu and no tray icon
-  yet; autostart is only configurable in `config.json` for now.
+- No drag & drop of files into groups and no shell context menu yet.
+- Windows files new tray icons in the overflow area; drag it onto the taskbar if
+  you want it visible all the time.
+- The editor offers four font families; any other installed family is only
+  reachable by editing `config.json`.
 - A folder created while the app is running appears after a restart.
 - Icons come from the shell image list at 48 px (32 px fallback); per-monitor
   DPI scaling for the panel is basic.
+- The tray icon is a placeholder drawn in code until a designed one replaces it.
 
 ## Roadmap
 
@@ -173,9 +251,11 @@ The single timer is a 2 s watchdog that checks whether the desktop host moved.
 | ✅ 1 | Groups from a root folder, per-group tabs and panels, icon grid, launch |
 | ✅ 2 | Create/rename/reorder groups, free tab anchoring, autostart flag |
 | ✅ 3 | Tab orientation on drag, group editor (name, opacity, colour), Commons Clause licence |
-| 4 | Drag & drop between groups, shell context menu, tray icon with autostart toggle |
-| 5 | Optional "hide desktop icons" mode with a guaranteed restore |
-| 6 | Per-monitor work areas; Direct2D icons and DPI-crisp rendering |
+| ✅ 4 | Tab shape/font/size/alignment, generated tray icon with menu and autostart toggle, portable config |
+| 5 | Drag & drop between groups, shell context menu |
+| 6 | Optional "hide desktop icons" mode with a guaranteed restore |
+| 7 | Per-monitor work areas; Direct2D icons and DPI-crisp rendering |
+| 8 | Installer (Inno Setup or MSI) with a designed icon and code signing |
 
 ## Development notes
 
@@ -199,9 +279,24 @@ The single timer is a 2 s watchdog that checks whether the desktop host moved.
   work-area edge. Both `anchored_rect` and the painter use the same rule, so a
   drop, a restart and a DPI/work-area change always agree and nothing has to be
   remembered or polled.
-- `edit::ask` is a popup built from GDI plus one `EDIT` control; the slider and
-  swatches are hit-tested by hand. It returns the values (or `None` on cancel)
-  and re-opens with the error note when the name is rejected.
+- `edit::ask` is a popup built from GDI plus one `EDIT` control; the two sliders,
+  the colour swatches, the chips and the previews are hit-tested and drawn by
+  hand. It returns the values (or `None` on cancel) and re-opens with the error
+  note when the name is rejected. Both previews call `tab::paint_face`, the same
+  routine the real tabs use, so the editor cannot drift from the desktop.
+- Tab shapes are `SetWindowRgn` regions, not painted corners: the desktop shows
+  through the cut corners and the click area matches the silhouette. The window
+  owns the region after the call, so `restyle` creates a fresh one and lets
+  Windows delete the old one; a square tab uses `CreateRectRgn`, rounded and pill
+  use `CreateRoundRectRgn` with a doubled radius.
+- The tray icon is generated at startup (32 px, 4× supersampled, straight-alpha
+  32 bpp DIB handed to `CreateIconIndirect`), so there is no resource file to keep
+  in sync; replacing it means returning a different `HICON` from `icon.rs`.
+  `NIM_ADD` is repeated when `TaskbarCreated` arrives, because an Explorer restart
+  takes the icon with it.
+- The tray icon owns a separate hidden `FoldersTray` popup window. Its menu runs a
+  nested message loop, so the `App` borrow is taken before and after the menu,
+  never across it — same rule as tab menus and `edit::ask`.
 - `TrackPopupMenu` takes focus away from the desktop, so the previous foreground
   window is restored afterwards or the tabs would stop receiving hover.
 - Delete a group's tab with `DestroyWindow` only after clearing `open`/`hover`;

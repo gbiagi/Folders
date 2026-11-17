@@ -1,7 +1,7 @@
 //! Autostart through `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 //!
-//! Controlled by `"autostart": true` in `config.json` and applied at startup.
-//! A tray icon will expose the same switch later.
+//! Controlled by `"autostart": true` in `config.json` and applied at startup;
+//! the tray menu toggles the same value at runtime.
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::System::Registry::{

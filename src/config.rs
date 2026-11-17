@@ -11,7 +11,9 @@
 //!     { "folder": "Work",  "edge": "right", "slot": 0, "anchor": null,
 //!       "opacity": 75, "color": null },
 //!     { "folder": "Games", "edge": "right", "slot": 1,
-//!       "anchor": { "x": 1200, "y": 300 }, "opacity": 60, "color": "#E8B23D" }
+//!       "anchor": { "x": 1200, "y": 300 }, "opacity": 60, "color": "#E8B23D",
+//!       "style": { "shape": "pill", "font": "Arial", "size": 14,
+//!                  "bold": false, "align": "start" } }
 //!   ]
 //! }
 //! ```
@@ -23,6 +25,9 @@
 //! A free tab is horizontal by default. It turns vertical (and snaps flush) when
 //! dropped against the left or right edge of the work area; that is derived from
 //! `anchor`, so no screen state has to be tracked.
+//!
+//! If a file named `folders.portable` sits next to the executable, the config is
+//! read from and written to that folder instead of `%APPDATA%\Folders`.
 
 use std::fs;
 use std::path::PathBuf;
@@ -52,6 +57,76 @@ pub struct Anchor {
     pub y: i32,
 }
 
+/// Corner treatment of a tab handle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Shape {
+    Square,
+    #[default]
+    Rounded,
+    Pill,
+}
+
+/// Where the name sits along the tab's long side. `Start` is top for vertical
+/// tabs and the leading edge for horizontal ones.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Align {
+    Start,
+    #[default]
+    Center,
+    End,
+}
+
+/// Per-group look of the tab handle. Every field has a default so old configs
+/// and hand-edited ones stay valid.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TabStyle {
+    pub shape: Shape,
+    pub font: String,
+    pub size: i32,
+    pub bold: bool,
+    pub align: Align,
+}
+
+impl Default for TabStyle {
+    fn default() -> Self {
+        TabStyle {
+            shape: Shape::Rounded,
+            font: "Segoe UI".to_string(),
+            size: 13,
+            bold: true,
+            align: Align::Center,
+        }
+    }
+}
+
+impl TabStyle {
+    pub fn is_default(&self) -> bool {
+        *self == TabStyle::default()
+    }
+
+    /// Clamp values that came from a hand-edited config file.
+    pub fn normalized(mut self) -> TabStyle {
+        self.size = self.size.clamp(MIN_FONT, MAX_FONT);
+        self.font = self.font.trim().to_string();
+        if self.font.is_empty() || self.font.chars().count() > 64 {
+            self.font = TabStyle::default().font;
+        }
+        self
+    }
+
+    /// Corner radius for a tab of this size, in pixels.
+    pub fn radius(&self, w: i32, h: i32) -> i32 {
+        match self.shape {
+            Shape::Square => 0,
+            Shape::Rounded => 10.min(w.min(h) / 2),
+            Shape::Pill => w.min(h) / 2,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GroupCfg {
     pub folder: String,
@@ -68,6 +143,9 @@ pub struct GroupCfg {
     /// Tab accent colour as `#rrggbb`. `null` = derived from the slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    /// Tab shape, font, size and alignment. Omitted while the defaults apply.
+    #[serde(default, skip_serializing_if = "TabStyle::is_default")]
+    pub style: TabStyle,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -94,6 +172,13 @@ pub const DEFAULT_OPACITY: u8 = 75;
 pub const MIN_OPACITY: u8 = 30;
 pub const MAX_OPACITY: u8 = 100;
 
+/// Accepted tab-label font sizes, in pixels.
+pub const MIN_FONT: i32 = 9;
+pub const MAX_FONT: i32 = 18;
+
+/// Fonts offered by the editor. Any installed family works in the config file.
+pub const FONTS: [&str; 4] = ["Segoe UI", "Arial", "Consolas", "Georgia"];
+
 pub const PANEL_COLS: i32 = 4;
 pub const CELL_W: i32 = 84;
 pub const CELL_H: i32 = 92;
@@ -116,18 +201,45 @@ fn default_root() -> PathBuf {
     PathBuf::from(home).join("Groups")
 }
 
+/// Folder that holds `config.json` and `folders.log`: next to the exe when a
+/// `folders.portable` marker sits there, `%APPDATA%\Folders` otherwise. Resolved
+/// once per process, so logging costs nothing.
+pub fn config_dir() -> &'static std::path::Path {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                if dir.join("folders.portable").exists() {
+                    return dir.to_path_buf();
+                }
+            }
+        }
+        util::appdata_dir()
+    })
+}
+
 impl Config {
     pub fn position() -> PathBuf {
-        util::appdata_dir().join("config.json")
+        config_dir().join("config.json")
     }
 
     pub fn load() -> Config {
         let path = Self::position();
         let mut cfg = match fs::read_to_string(&path) {
-            Ok(s) => serde_json::from_str::<Config>(&s).unwrap_or_else(|e| {
-                crate::log!("config.json is not valid ({e}); using defaults");
-                Config::default()
-            }),
+            Ok(s) => match serde_json::from_str::<Config>(&s) {
+                Ok(c) => c,
+                Err(e) => {
+                    // Keep the unreadable file: `save` below would otherwise
+                    // replace the user's layout with defaults.
+                    let bad = path.with_file_name("config.invalid.json");
+                    let _ = fs::write(&bad, &s);
+                    crate::log!(
+                        "config.json is not valid ({e}); a copy is at {}",
+                        bad.display()
+                    );
+                    Config::default()
+                }
+            },
             Err(_) => Config::default(),
         };
 
@@ -188,6 +300,7 @@ impl Config {
                 anchor: None,
                 opacity: None,
                 color: None,
+                style: TabStyle::default(),
             });
         }
 

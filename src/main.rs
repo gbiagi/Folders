@@ -7,7 +7,8 @@
 //! the desktop window tree (`Progman`), so they only show up when the desktop
 //! does and never float above games or fullscreen video.
 //!
-//! Hotkeys: Ctrl+Alt+Space = first group, Ctrl+Alt+Q = quit.
+//! Hotkeys: Ctrl+Alt+Space = first group, Ctrl+Alt+H = hide all, Ctrl+Alt+Q = quit.
+//! The tray icon mirrors those actions and toggles autostart.
 
 /// Log one line when `FOLDERS_LOG` is set (release builds have no console).
 #[macro_export]
@@ -22,6 +23,7 @@ mod config;
 mod desktop;
 mod edit;
 mod groups;
+mod icon;
 mod icons;
 mod logging;
 mod panel;
@@ -30,6 +32,7 @@ mod render;
 mod shell;
 mod startup;
 mod tab;
+mod tray;
 mod util;
 
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -152,6 +155,9 @@ fn main() {
         if !register_class(w!("FoldersEdit"), edit::wndproc) {
             crate::log!("RegisterClassW(FoldersEdit) failed");
         }
+        if !register_class(w!("FoldersTray"), tray::wndproc) {
+            crate::log!("RegisterClassW(FoldersTray) failed");
+        }
 
         let cfg = config::Config::load();
         crate::log!("root           : {}", cfg.root);
@@ -203,10 +209,31 @@ fn main() {
             let _ = app::try_with(|a| a.show(0));
         }
 
+        // Hidden window that owns the notification-area icon.
+        match CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("FoldersTray"),
+            w!("Folders"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            HWND::default(),
+            HMENU::default(),
+            instance(),
+            None,
+        ) {
+            Ok(h) => tray::init(h),
+            Err(e) => crate::log!("tray window failed: {e:?}"),
+        }
+
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+
+        tray::remove();
     }
 }
