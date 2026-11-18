@@ -26,6 +26,7 @@ use crate::app;
 use crate::icon;
 
 const WM_TRAY: u32 = WM_APP + 1;
+const WM_TRAY_MENU: u32 = WM_APP + 2;
 const MENU_SHOW: usize = 1;
 const MENU_HIDE: usize = 2;
 const MENU_AUTOSTART: usize = 3;
@@ -114,12 +115,21 @@ pub fn remove() {
 }
 
 pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_TRAY_MENU {
+        menu(hwnd);
+        return LRESULT(0);
+    }
     if msg == WM_TRAY {
         match (lp.0 as u32) & 0xFFFF {
             WM_LBUTTONUP => {
                 let _ = app::try_with(|a| a.toggle(0));
             }
-            WM_RBUTTONUP => menu(hwnd),
+            // Open the menu on the next message: if it opened inside this
+            // button-up the same click could be read as a menu selection, and
+            // near the taskbar the item under the pointer is the last one.
+            WM_RBUTTONUP | 0x007B => {
+                let _ = PostMessageW(hwnd, WM_TRAY_MENU, WPARAM(0), LPARAM(0));
+            }
             _ => {}
         }
         return LRESULT(0);
@@ -170,6 +180,7 @@ fn menu(owner: HWND) {
             None,
         )
         .0;
+        crate::log!("tray: menu cmd {cmd} at ({}, {})", pt.x, pt.y);
         // The classic popup-menu dance, otherwise the menu can stick around.
         let _ = PostMessageW(owner, 0, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);

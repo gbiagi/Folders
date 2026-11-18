@@ -1,0 +1,5 @@
+# Portable release: link the C++/C runtime statically so folders.exe does not
+# depend on vcruntime140.dll being installed. Windows 10/11 already ship the
+# UCRT, so this leaves the exe with nothing to install alongside it.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

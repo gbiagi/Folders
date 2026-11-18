@@ -1,12 +1,11 @@
 //! Small GDI drawing helpers. Everything is cached or created per paint; there
 //! is no render loop, we only draw when Windows asks.
 
-use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
+use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, GetTextExtentPoint32W,
-    RoundRect, SelectObject, SetBkMode, SetTextColor, TextOutW, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DRAW_TEXT_FORMAT, DT_NOPREFIX, DT_TOP, HDC, HFONT,
-    HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, RoundRect, SelectObject,
+    SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DRAW_TEXT_FORMAT, DT_NOPREFIX, DT_TOP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL, HICON};
 
@@ -62,16 +61,6 @@ pub fn font(px: i32, weight: i32, face: &str, escapement: i32) -> HFONT {
     }
 }
 
-pub fn text_at(hdc: HDC, s: &str, x: i32, y: i32, color: COLORREF) {
-    let mut buf: Vec<u16> = s.encode_utf16().collect();
-    unsafe {
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, color);
-        let _ = TextOutW(hdc, x, y, &buf);
-    }
-    let _ = &mut buf;
-}
-
 pub fn text_in(hdc: HDC, s: &str, rc: &mut RECT, color: COLORREF, flags: DRAW_TEXT_FORMAT) {
     let mut buf: Vec<u16> = s.encode_utf16().collect();
     unsafe {
@@ -79,16 +68,6 @@ pub fn text_in(hdc: HDC, s: &str, rc: &mut RECT, color: COLORREF, flags: DRAW_TE
         SetTextColor(hdc, color);
         let _ = DrawTextW(hdc, &mut buf, rc as *mut RECT, flags | DT_TOP | DT_NOPREFIX);
     }
-}
-
-/// Width of `s` in the currently selected font, for the rotated tab labels.
-pub fn text_len(hdc: HDC, s: &str) -> i32 {
-    let buf: Vec<u16> = s.encode_utf16().collect();
-    let mut size = SIZE::default();
-    unsafe {
-        let _ = GetTextExtentPoint32W(hdc, &buf, &mut size);
-    }
-    size.cx
 }
 
 pub fn icon(hdc: HDC, hicon: isize, x: i32, y: i32, size: i32) {

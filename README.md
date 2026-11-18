@@ -192,9 +192,9 @@ Group **folders** are only discovered at startup for now.
 
 ## Packaging
 
-The build is a **single portable exe** (`target\release\folders.exe`, ~326 KB, no
-runtime, no installer). That is the recommended shape until the icon and the
-final look are settled:
+The build is a **single portable exe** (`target\release\folders.exe`, ~430 KB,
+static runtime, no installer). That is the recommended shape until the icon and
+the final look are settled:
 
 - **Portable now.** Copy the exe anywhere and run it. By default everything it
   writes goes to `%APPDATA%\Folders` (config, log). To keep the config next to the
@@ -211,6 +211,19 @@ final look are settled:
 To hand a build to someone today: `cargo build --release`, then zip
 `folders.exe` together with `README.md` and `LICENSE`.
 
+**The recipient does not need Rust**, Cargo, Visual Studio or any installer - only
+`folders.exe`. Do **not** send the `target\release` folder: it also holds
+`deps\`, `build\`, `folders.pdb` and `.d` files, only the exe is needed. A zip with
+`folders.exe`, `README.md` and `LICENSE` is the whole distribution.
+
+The executable is linked against the C runtime **statically**
+(`.cargo\config.toml` sets `+crt-static`), so it starts on a clean Windows 10/11
+with no Visual C++ redistributable. Windows 10/11 ship the UCRT; there is nothing
+else to install.
+
+Building on your machine is only needed to produce a new exe after a code change;
+it is not part of what end users do.
+
 ## Performance
 
 Measured on Windows 10 22H2, four groups, the tray icon running and no panel
@@ -218,7 +231,7 @@ open:
 
 | Metric | Value |
 |---|---|
-| Binary | ~326 KB |
+| Binary | ~430 KB (static CRT) |
 | Working set | ~11 MB (~3 MB private) |
 | Idle CPU over 10 s | 0.000 s |
 | Threads / handles | 4 / ~184 |

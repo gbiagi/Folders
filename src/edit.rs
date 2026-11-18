@@ -11,10 +11,11 @@ use std::mem::transmute;
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BeginPath, CreateSolidBrush, DeleteObject, EndPaint, EndPath, GetMonitorInfoW,
-    InvalidateRect, MonitorFromPoint, RestoreDC, RoundRect, SaveDC, ScreenToClient, SelectClipPath,
-    SetBkColor, SetTextColor, DT_CENTER, DT_SINGLELINE, HBRUSH, HDC, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, RGN_AND,
+    BeginPaint, BeginPath, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush,
+    DeleteDC, DeleteObject, EndPaint, EndPath, GetMonitorInfoW, InvalidateRect, MonitorFromPoint,
+    RestoreDC, RoundRect, SaveDC, ScreenToClient, SelectClipPath, SelectObject, SetBkColor,
+    SetTextColor, DT_CENTER, DT_SINGLELINE, HBRUSH, HDC, HGDIOBJ, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, RGN_AND, SRCCOPY,
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -28,8 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, TranslateMessage, GWLP_USERDATA, GWLP_WNDPROC, HMENU, MSG, SW_SHOW,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_CTLCOLOREDIT,
     WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WM_QUIT, WM_SETFONT, WNDPROC, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP,
-    WS_VISIBLE,
+    WM_QUIT, WM_SETFONT, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 
 use crate::config::{Align, Shape, TabStyle, FONTS, MAX_FONT, MAX_OPACITY, MIN_FONT, MIN_OPACITY};
@@ -170,7 +171,7 @@ pub fn ask(title: &str, values: &Values, auto: COLORREF, note: Option<&str>) -> 
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             w!("FoldersEdit"),
             w!("Folders"),
-            WS_POPUP,
+            WS_POPUP | WS_CLIPCHILDREN,
             x,
             y,
             W,
@@ -563,9 +564,18 @@ fn paint(hwnd: HWND) {
     };
     unsafe {
         let mut ps = PAINTSTRUCT::default();
-        let hdc = BeginPaint(hwnd, &mut ps);
+        let dc = BeginPaint(hwnd, &mut ps);
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
+
+        // Hover changes repaint the whole dialog, so compose the frame in an
+        // off-screen bitmap and blit it once. Painting straight into the window
+        // shows the background fill for a moment before the shapes land, and
+        // that reads as flicker while the pointer moves.
+        let mem = CreateCompatibleDC(dc);
+        let bmp = CreateCompatibleBitmap(dc, rc.right.max(1), rc.bottom.max(1));
+        let old_bmp = SelectObject(mem, HGDIOBJ(bmp.0));
+        let hdc = mem;
 
         render::fill(hdc, &rc, render::rgb(32, 32, 38));
         edge(hdc, &rc, render::rgb(56, 56, 68));
@@ -748,6 +758,10 @@ fn paint(hwnd: HWND) {
         button(hdc, CANCEL, "Cancel", st.hover == Hit::Cancel, false);
         button(hdc, SAVE, "Save", st.hover == Hit::Save, true);
 
+        let _ = BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old_bmp);
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        let _ = DeleteDC(mem);
         let _ = EndPaint(hwnd, &ps);
     }
 }

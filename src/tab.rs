@@ -7,8 +7,9 @@
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateRectRgn, CreateRoundRectRgn, EndPaint, InvalidateRect, SetWindowRgn,
-    DT_CENTER, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC, PAINTSTRUCT,
+    BeginPaint, CreateRectRgn, CreateRoundRectRgn, EndPaint, InvalidateRect, RestoreDC, SaveDC,
+    SetGraphicsMode, SetWindowRgn, SetWorldTransform, DT_CENTER, DT_LEFT, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, GM_ADVANCED, HDC, PAINTSTRUCT, XFORM,
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -24,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::app::{self, App, Group, MenuCmd};
 use crate::config::{self, Align, Edge, TabStyle};
 use crate::prompt;
-use crate::render::{self, text_at, text_in, with_font};
+use crate::render::{self, text_in, with_font};
 use crate::{desktop, edit};
 
 pub const HOVER_ALPHA: u8 = 245;
@@ -393,36 +394,46 @@ fn draw_label(hdc: HDC, rc: &RECT, name: &str, style: &TabStyle, vertical: bool)
     let pad = 8;
     let weight = if style.bold { 600 } else { 400 };
     let color = render::rgb(228, 228, 236);
+    let fmt = match style.align {
+        Align::Start => DT_LEFT,
+        Align::Center => DT_CENTER,
+        Align::End => DT_RIGHT,
+    } | DT_SINGLELINE
+        | DT_VCENTER;
 
-    if vertical {
-        // 900 = 90 degrees counter-clockwise: text runs bottom to top.
-        let f = render::font(style.size, weight, &style.font, 900);
-        with_font(hdc, f, || {
-            let len = render::text_len(hdc, name);
-            let top = rc.top + pad;
-            let bottom = rc.bottom - pad;
-            let y = match style.align {
-                Align::Start => bottom,
-                Align::Center => (top + bottom + len) / 2,
-                Align::End => top + len,
-            };
-            // Column centre; the baseline sits a little right of it.
-            let x = rc.left + (rc.right - rc.left) / 2 + style.size / 4 - 1;
-            text_at(hdc, name, x, y, color);
-        });
-    } else {
-        let mut r = *rc;
-        r.left += pad;
-        r.right -= pad;
-        let fmt = match style.align {
-            Align::Start => DT_LEFT,
-            Align::Center => DT_CENTER,
-            Align::End => DT_RIGHT,
-        } | DT_SINGLELINE
-            | DT_VCENTER;
-        let f = render::font(style.size, weight, &style.font, 0);
-        with_font(hdc, f, || {
+    let f = render::font(style.size, weight, &style.font, 0);
+    with_font(hdc, f, || {
+        if vertical {
+            // Turn the coordinate space instead of the glyphs: logical `x` runs
+            // bottom to top and logical `y` left to right, so the normal
+            // horizontal layout lands centred across the tab and aligned along
+            // it, exactly like the horizontal tab.
+            unsafe {
+                let saved = SaveDC(hdc);
+                let _ = SetGraphicsMode(hdc, GM_ADVANCED);
+                let xf = XFORM {
+                    eM11: 0.0,
+                    eM12: -1.0,
+                    eM21: 1.0,
+                    eM22: 0.0,
+                    eDx: rc.left as f32,
+                    eDy: rc.bottom as f32,
+                };
+                let _ = SetWorldTransform(hdc, &xf);
+                let mut r = RECT {
+                    left: pad,
+                    top: 0,
+                    right: rc.bottom - rc.top - pad,
+                    bottom: rc.right - rc.left,
+                };
+                text_in(hdc, name, &mut r, color, fmt);
+                let _ = RestoreDC(hdc, saved);
+            }
+        } else {
+            let mut r = *rc;
+            r.left += pad;
+            r.right -= pad;
             text_in(hdc, name, &mut r, color, fmt);
-        });
-    }
+        }
+    });
 }
