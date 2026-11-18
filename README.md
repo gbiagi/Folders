@@ -6,11 +6,13 @@ the group's panel only appears while you are using it.
 
 ![Tabs on the desktop: rounded, pill-shaped and docked](docs/groups-desktop.jpg)
 
-Status: **phase 4** — groups, tabs, panels, icons and launching work; every tab can
+Status: **phase 6** — groups, tabs, panels, icons and launching work; every tab can
 be edited (name, colour, opacity, shape, font, size, weight, label position),
-reordered and dragged anywhere on screen, and a tray icon carries the global
-actions and the autostart switch. Drag & drop and the shell context menu are still
-ahead. It ships as a single portable exe for now — see [Packaging](#packaging).
+reordered and dragged anywhere on screen, a panel's grid can be widened or
+narrowed by hand, desktop icons can be dropped onto a tab, and a tray icon
+carries the global actions and the autostart switch. Dragging icons *between*
+groups and the shell context menu are still ahead. It ships as a single portable
+exe for now — see [Packaging](#packaging).
 
 ## How it works
 
@@ -40,6 +42,13 @@ ahead. It ships as a single portable exe for now — see [Packaging](#packaging)
 - Hovering a tab opens that group's **panel** next to it; leaving the tab and
   the panel hides it again after 300 ms. Only one panel is open at a time. A
   free tab opens its panel towards whichever side has more room.
+- **The panel's grid can be resized.** A short bar on the panel's outer edge is
+  a drag handle: pull it outward for more icons per row, inward for fewer (one
+  to twelve columns). The icons reflow while the button is down and the width is
+  remembered per group in `cols`, so a group of eight can sit on a single row.
+  Top and bottom panels grow from their centre and have a handle on both ends.
+  Nothing is polled: the handle is hit-tested from `WM_MOUSEMOVE` and the cursor
+  only changes over those few pixels.
 - Clicking an icon launches it with `ShellExecuteEx` (`.lnk` files, `.url`,
   `.exe`, folders, documents).
 - **Dragging a desktop icon onto a tab moves it into that group.** The tab draws
@@ -80,6 +89,7 @@ instance runs; a second one exits immediately.
 | Move away | Panel hides after ~300 ms |
 | Click a tab | Toggles the panel |
 | Click an icon | Launches it |
+| Drag a panel's outer edge | Widens or narrows the icon grid (1–12 columns) |
 | Drag a desktop icon onto a tab | Moves the file into that group |
 | Drag a tab | Moves the group to a free position; the left/right edge makes it vertical |
 | Right-click a tab | Group menu (see below) |
@@ -154,7 +164,7 @@ the exe instead (see [Packaging](#packaging)).
   "autostart": false,
   "groups": [
     { "folder": "Games", "edge": "right", "slot": 0, "anchor": null },
-    { "folder": "Tools", "edge": "right", "slot": 1, "anchor": null },
+    { "folder": "Tools", "edge": "right", "slot": 1, "anchor": null, "cols": 8 },
     { "folder": "Work",  "edge": "right", "slot": 2,
       "anchor": { "x": 982, "y": 342 },
       "style": { "shape": "pill", "font": "Georgia", "size": 16,
@@ -178,6 +188,9 @@ the exe instead (see [Packaging](#packaging)).
   omitted while the default applies.
 - `color` — tab accent as `"#rrggbb"`; `null` (or omitted) uses the per-slot
   palette. The opened panel header uses the same colour.
+- `cols` — icons per row in the opened panel (`1`–`12`, default `4`); omitted
+  while the default applies. Dragging the panel's outer edge rewrites it, and it
+  is also clamped to what the work area can show.
 - `style` — tab look, omitted while everything is at its default:
   - `shape`: `square` | `rounded` (default, 10 px corner) | `pill` (half the
     short side);
@@ -262,6 +275,8 @@ The single timer is a 2 s watchdog that checks whether the desktop host moved.
 - The editor offers four font families; any other installed family is only
   reachable by editing `config.json`.
 - A folder created while the app is running appears after a restart.
+- A panel never grows taller than the work area, so a group with many items and
+  only one or two columns still clips at the bottom.
 - Icons come from the shell image list at 48 px (32 px fallback); per-monitor
   DPI scaling for the panel is basic.
 - The tray icon is a placeholder drawn in code until a designed one replaces it.
@@ -276,10 +291,11 @@ The single timer is a 2 s watchdog that checks whether the desktop host moved.
 | ✅ 3 | Tab orientation on drag, group editor (name, opacity, colour), Commons Clause licence |
 | ✅ 4 | Tab shape/font/size/alignment, generated tray icon with menu and autostart toggle, portable config |
 | ✅ 5 | Desktop icon → tab drag and drop (OLE drop target), collision-safe moves |
-| 6 | Drag icons between groups and out of a group; shell context menu |
-| 7 | Optional "hide desktop icons" mode with a guaranteed restore |
-| 8 | Per-monitor work areas; Direct2D icons and DPI-crisp rendering |
-| 9 | Installer (Inno Setup or MSI) with a designed icon and code signing |
+| ✅ 6 | Resizable panel grid: drag a panel's outer edge, per-group `cols` |
+| 7 | Drag icons between groups and out of a group; shell context menu |
+| 8 | Optional "hide desktop icons" mode with a guaranteed restore |
+| 9 | Per-monitor work areas; Direct2D icons and DPI-crisp rendering |
+| 10 | Installer (Inno Setup or MSI) with a designed icon and code signing |
 
 ## Development notes
 
@@ -333,6 +349,16 @@ The single timer is a 2 s watchdog that checks whether the desktop host moved.
 - Delete a group's tab with `DestroyWindow` only after clearing `open`/`hover`;
   hidden `WS_CHILD` windows do not own their z-order until shown, so panels are
   shown first and placed with `SetWindowPos` afterwards.
+- Panel resizing is arithmetic on two numbers: which edge is free (`grip_edges`
+  compares the panel's centre with the tab's, so docked and free panels use the
+  same rule) and the cursor's distance from that edge. The grid snaps to whole
+  cells, the panel is re-placed from the pinned edge on every `WM_MOUSEMOVE`, and
+  the column count is saved on `WM_LBUTTONUP`. `WM_CAPTURECHANGED` rolls the
+  count back, so losing capture never leaves a half-applied size behind.
+- The hide timer is disarmed and skipped while a resize owns the capture, and
+  `maybe_hide` accepts an 8 px border around the panel: a release lands exactly
+  on the outer edge (the width snaps under the cursor), and without the margin
+  the panel would disappear the moment the button comes up.
 
 ## License
 

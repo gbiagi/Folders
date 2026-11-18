@@ -12,6 +12,7 @@
 //!       "opacity": 75, "color": null },
 //!     { "folder": "Games", "edge": "right", "slot": 1,
 //!       "anchor": { "x": 1200, "y": 300 }, "opacity": 60, "color": "#E8B23D",
+//!       "cols": 8,
 //!       "style": { "shape": "pill", "font": "Arial", "size": 14,
 //!                  "bold": false, "align": "start" } }
 //!   ]
@@ -21,6 +22,9 @@
 //! Every subfolder of `root` becomes a group automatically; the file only
 //! stores where each one lives. Docked groups stack along an edge by `slot`;
 //! a group with an `anchor` is free-floating at that work-area offset.
+//!
+//! `cols` is how many icons the open panel shows per row. Dragging the panel's
+//! outer edge rewrites it, so the grid keeps the width the user chose.
 //!
 //! A free tab is horizontal by default. It turns vertical (and snaps flush) when
 //! dropped against the left or right edge of the work area; that is derived from
@@ -143,6 +147,9 @@ pub struct GroupCfg {
     /// Tab accent colour as `#rrggbb`. `null` = derived from the slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    /// Columns in the open panel's grid. `null` = `DEFAULT_COLS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<i32>,
     /// Tab shape, font, size and alignment. Omitted while the defaults apply.
     #[serde(default, skip_serializing_if = "TabStyle::is_default")]
     pub style: TabStyle,
@@ -179,11 +186,16 @@ pub const MAX_FONT: i32 = 18;
 /// Fonts offered by the editor. Any installed family works in the config file.
 pub const FONTS: [&str; 4] = ["Segoe UI", "Arial", "Consolas", "Georgia"];
 
-pub const PANEL_COLS: i32 = 4;
+pub const DEFAULT_COLS: i32 = 4;
+pub const MIN_COLS: i32 = 1;
+pub const MAX_COLS: i32 = 12;
 pub const CELL_W: i32 = 84;
 pub const CELL_H: i32 = 92;
 pub const PANEL_PAD: i32 = 16;
 pub const PANEL_HEADER: i32 = 62;
+
+/// Width of the draggable band along a panel's vertical edge.
+pub const PANEL_GRIP: i32 = 8;
 
 impl Default for Config {
     fn default() -> Self {
@@ -300,6 +312,7 @@ impl Config {
                 anchor: None,
                 opacity: None,
                 color: None,
+                cols: None,
                 style: TabStyle::default(),
             });
         }
@@ -496,10 +509,32 @@ pub fn clamp_rect(mut r: RECT) -> RECT {
     r
 }
 
-pub fn panel_size(items: usize) -> (i32, i32) {
-    let rows = ((items.max(1) as i32) + PANEL_COLS - 1) / PANEL_COLS;
+/// Widest grid that still fits the current work area.
+pub fn max_cols() -> i32 {
     let wa = work_area();
-    let w = PANEL_COLS * CELL_W + PANEL_PAD * 2;
+    let usable = (wa.right - wa.left) - PANEL_PAD * 2 - 16;
+    (usable / CELL_W).clamp(MIN_COLS, MAX_COLS)
+}
+
+pub fn clamp_cols(cols: i32) -> i32 {
+    cols.clamp(MIN_COLS, max_cols())
+}
+
+/// Column count that best matches a panel width, so a drag snaps to cells.
+pub fn cols_for_width(width: i32) -> i32 {
+    let cells = (width - PANEL_PAD * 2).max(0);
+    clamp_cols((cells + CELL_W / 2) / CELL_W)
+}
+
+pub fn panel_width(cols: i32) -> i32 {
+    clamp_cols(cols) * CELL_W + PANEL_PAD * 2
+}
+
+pub fn panel_size(items: usize, cols: i32) -> (i32, i32) {
+    let cols = clamp_cols(cols);
+    let rows = ((items.max(1) as i32) + cols - 1) / cols;
+    let wa = work_area();
+    let w = panel_width(cols);
     let h = (PANEL_HEADER + rows * CELL_H + PANEL_PAD)
         .min(wa.bottom - wa.top - 90)
         .max(PANEL_HEADER + CELL_H + PANEL_PAD);

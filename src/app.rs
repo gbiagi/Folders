@@ -16,9 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN,
 };
 
-use crate::config::{
-    self, Anchor, Config, Edge, CELL_H, CELL_W, PANEL_COLS, PANEL_HEADER, PANEL_PAD,
-};
+use crate::config::{self, Anchor, Config, Edge, CELL_H, CELL_W, PANEL_HEADER, PANEL_PAD};
 use crate::groups::{self, Item};
 use crate::{desktop, drop, icons, panel, render, shell, tab};
 
@@ -35,6 +33,8 @@ pub struct Group {
     pub color: Option<COLORREF>,
     /// Shape, font, size and alignment of the tab handle.
     pub style: config::TabStyle,
+    /// Icons per row in the open panel.
+    pub cols: i32,
     pub tab: HWND,
     pub panel: HWND,
     pub items: Vec<Item>,
@@ -78,6 +78,18 @@ pub struct Drag {
     pub moved: bool,
 }
 
+/// An in-progress panel width drag. The grid grows from a fixed reference, so
+/// the edge under the cursor stays put while the column count snaps.
+pub struct PanelResize {
+    pub idx: usize,
+    /// Screen x of the edge, or of the centre for panels that grow both ways.
+    pub origin: i32,
+    /// `+1` grows to the right of `origin`, `-1` to the left; unused when centred.
+    pub dir: i32,
+    pub centered: bool,
+    pub start_cols: i32,
+}
+
 #[allow(dead_code)] // cfg is kept for later write-back of group edits
 pub struct App {
     pub cfg: Config,
@@ -92,6 +104,9 @@ pub struct App {
     /// Hidden window that owns the hotkeys and the popup menus.
     pub main: HWND,
     pub drag: Option<Drag>,
+    pub resize: Option<PanelResize>,
+    /// Panel whose resize grip the cursor is on, for the hint colour.
+    pub grip_hot: Option<usize>,
 }
 
 thread_local! {
@@ -135,6 +150,7 @@ impl App {
                     .clamp(config::MIN_OPACITY, config::MAX_OPACITY),
                 color: g.color.as_deref().and_then(config::parse_hex),
                 style: g.style.clone().normalized(),
+                cols: config::clamp_cols(g.cols.unwrap_or(config::DEFAULT_COLS)),
                 tab: HWND::default(),
                 panel: HWND::default(),
                 items: Vec::new(),
@@ -153,6 +169,8 @@ impl App {
             host: HWND::default(),
             main: HWND::default(),
             drag: None,
+            resize: None,
+            grip_hot: None,
         }
     }
 
@@ -231,9 +249,22 @@ impl App {
         crate::log!("open  {idx} {}", self.groups[idx].name);
     }
 
-    /// Size and position an existing panel for the current item count. The
-    /// panel may already be visible (a drop added items), so placing it is
-    /// enough; `show` reveals it first.
+    /// Standard rect for this group's panel at a given column count.
+    fn panel_target(&self, idx: usize, cols: i32) -> RECT {
+        let g = &self.groups[idx];
+        let tab = g.tab_rect();
+        let size = config::panel_size(g.items.len(), cols);
+        if g.anchor.is_some() {
+            config::panel_rect_free(tab, size)
+        } else {
+            config::panel_rect(g.edge, tab, size)
+        }
+    }
+
+    /// Size and position an existing panel for the current item count and
+    /// column choice. The panel may already be visible (a drop added items, a
+    /// resize changed the grid), so placing it is enough; `show` reveals it
+    /// first.
     fn place_panel(&mut self, idx: usize) {
         if idx >= self.groups.len() {
             return;
@@ -242,13 +273,7 @@ impl App {
         if !desktop::alive(h) {
             return;
         }
-        let tab = self.groups[idx].tab_rect();
-        let size = config::panel_size(self.groups[idx].items.len());
-        let rect = if self.groups[idx].anchor.is_some() {
-            config::panel_rect_free(tab, size)
-        } else {
-            config::panel_rect(self.groups[idx].edge, tab, size)
-        };
+        let rect = self.panel_target(idx, self.groups[idx].cols);
         desktop::place(h, rect, 16);
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(h, None, false);
@@ -277,6 +302,15 @@ impl App {
         if self.hover.map(|(g, _)| g) == Some(idx) {
             self.hover = None;
         }
+        if self.grip_hot == Some(idx) {
+            self.grip_hot = None;
+        }
+        if self.resize.as_ref().map(|r| r.idx) == Some(idx) {
+            let start = self.resize.take().map(|r| r.start_cols);
+            if start.is_some_and(|c| c != self.groups[idx].cols) {
+                self.save();
+            }
+        }
     }
 
     pub fn hide_all(&mut self) {
@@ -294,8 +328,12 @@ impl App {
         }
     }
 
-    /// Arm the "mouse left" grace timer on this group's panel.
+    /// Arm the "mouse left" grace timer on this group's panel. Never while a
+    /// resize drag owns the capture: the panel must stay put.
     pub fn arm_hide(&self, idx: usize) {
+        if self.resize.is_some() {
+            return;
+        }
         let h = self.groups[idx].panel;
         if desktop::alive(h) {
             unsafe {
@@ -314,6 +352,9 @@ impl App {
     }
 
     pub fn maybe_hide(&mut self, idx: usize) {
+        if self.resize.is_some() {
+            return;
+        }
         let h = self.groups[idx].panel;
         if !desktop::alive(h) {
             return;
@@ -337,7 +378,14 @@ impl App {
             );
         }
         let over_tab = point_in(tabr, pt);
-        let over_panel = point_in(window_rect(h), pt);
+        // The grip runs along the panel's outer edge, so a release snaps the
+        // edge exactly onto the cursor. Accept that border as "inside".
+        let mut pr = window_rect(h);
+        pr.left -= config::PANEL_GRIP;
+        pr.top -= config::PANEL_GRIP;
+        pr.right += config::PANEL_GRIP;
+        pr.bottom += config::PANEL_GRIP;
+        let over_panel = point_in(pr, pt);
         if !over_tab && !over_panel {
             self.hide(idx);
         }
@@ -345,16 +393,18 @@ impl App {
 
     /// Item under a point in panel client coordinates.
     pub fn item_at(&self, idx: usize, x: i32, y: i32) -> Option<usize> {
+        let g = self.groups.get(idx)?;
+        let cols = g.cols.max(1);
         if y < PANEL_HEADER || x < PANEL_PAD {
             return None;
         }
         let col = (x - PANEL_PAD) / CELL_W;
         let row = (y - PANEL_HEADER) / CELL_H;
-        if col < 0 || col >= PANEL_COLS || row < 0 {
+        if col < 0 || col >= cols || row < 0 {
             return None;
         }
-        let i = (row * PANEL_COLS + col) as usize;
-        if i < self.groups[idx].items.len() {
+        let i = (row * cols + col) as usize;
+        if i < g.items.len() {
             Some(i)
         } else {
             None
@@ -369,6 +419,173 @@ impl App {
             }
         }
         self.hide(idx);
+    }
+
+    // ---- resizing the panel grid -------------------------------------
+
+    /// Which vertical edges of the open panel can be dragged. Top and bottom
+    /// panels grow from their centre, so both edges work; side panels grow away
+    /// from the tab, so only the outer edge moves.
+    pub fn grip_edges(&self, idx: usize) -> (bool, bool) {
+        let g = match self.groups.get(idx) {
+            Some(g) => g,
+            None => return (false, false),
+        };
+        let r = window_rect(g.panel);
+        if r.right <= r.left {
+            return (false, false);
+        }
+        let pc = (r.left + r.right) / 2;
+        let t = g.tab_rect();
+        let tc = (t.left + t.right) / 2;
+        if pc < tc - 24 {
+            (true, false)
+        } else if pc > tc + 24 {
+            (false, true)
+        } else {
+            (true, true)
+        }
+    }
+
+    /// Is the cursor on a resize grip? `x`/`y` are screen coordinates.
+    pub fn grip_at(&self, idx: usize, x: i32, y: i32) -> bool {
+        let g = match self.groups.get(idx) {
+            Some(g) => g,
+            None => return false,
+        };
+        let r = window_rect(g.panel);
+        if r.right <= r.left {
+            return false;
+        }
+        // The window is rounded, so the corners are not part of the grip.
+        if y < r.top + 14 || y > r.bottom - 14 {
+            return false;
+        }
+        let (left, right) = self.grip_edges(idx);
+        (left && x <= r.left + config::PANEL_GRIP) || (right && x >= r.right - config::PANEL_GRIP)
+    }
+
+    /// Start dragging a panel edge. Returns false when `x` is not on a grip.
+    pub fn resize_begin(&mut self, idx: usize, x: i32) -> bool {
+        if idx >= self.groups.len() || !self.is_open(idx) {
+            return false;
+        }
+        let r = window_rect(self.groups[idx].panel);
+        if r.right <= r.left {
+            return false;
+        }
+        let (left, right) = self.grip_edges(idx);
+        let center = (r.left + r.right) / 2;
+        let (origin, dir, centered) = if left && x <= r.left + config::PANEL_GRIP {
+            if right {
+                (center, 0, true)
+            } else {
+                (r.right, -1, false)
+            }
+        } else if right && x >= r.right - config::PANEL_GRIP {
+            if left {
+                (center, 0, true)
+            } else {
+                (r.left, 1, false)
+            }
+        } else {
+            return false;
+        };
+
+        self.cancel_hide(idx);
+        self.hover = None;
+        self.grip_hot = Some(idx);
+        unsafe {
+            let _ =
+                windows::Win32::Graphics::Gdi::InvalidateRect(self.groups[idx].panel, None, false);
+        }
+        self.resize = Some(PanelResize {
+            idx,
+            origin,
+            dir,
+            centered,
+            start_cols: self.groups[idx].cols,
+        });
+        true
+    }
+
+    /// Follow the cursor: snap the column count and re-place the panel so the
+    /// grabbed edge stays under the pointer.
+    pub fn resize_move(&mut self) {
+        let (idx, origin, dir, centered) = match &self.resize {
+            Some(r) => (r.idx, r.origin, r.dir, r.centered),
+            None => return,
+        };
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let dist = (pt.x - origin).abs();
+        let cols = config::cols_for_width(if centered { dist * 2 } else { dist });
+        if cols == self.groups[idx].cols {
+            return;
+        }
+        self.groups[idx].cols = cols;
+
+        let mut r = self.panel_target(idx, cols);
+        let w = r.right - r.left;
+        if centered {
+            r.left = origin - w / 2;
+            r.right = r.left + w;
+        } else if dir < 0 {
+            r.right = origin;
+            r.left = origin - w;
+        } else {
+            r.left = origin;
+            r.right = origin + w;
+        }
+        let r = config::clamp_rect(r);
+        desktop::place(self.groups[idx].panel, r, 16);
+        unsafe {
+            let _ =
+                windows::Win32::Graphics::Gdi::InvalidateRect(self.groups[idx].panel, None, false);
+        }
+    }
+
+    /// Finish a resize; true when the column count changed (and was saved).
+    pub fn resize_end(&mut self) -> bool {
+        let r = match self.resize.take() {
+            Some(r) => r,
+            None => return false,
+        };
+        let changed = self.groups[r.idx].cols != r.start_cols;
+        // The drag keeps the grabbed edge fixed; the normal placement is the
+        // one to persist, so re-apply it now.
+        self.place_panel(r.idx);
+        if changed {
+            let name = self.groups[r.idx].name.clone();
+            let cols = self.groups[r.idx].cols;
+            crate::log!("group {name}: {cols} columns");
+            self.save();
+        }
+        changed
+    }
+
+    /// Capture was taken away before the button came up: restore the old grid.
+    pub fn resize_cancel(&mut self) {
+        let r = match self.resize.take() {
+            Some(r) => r,
+            None => return,
+        };
+        self.grip_hot = None;
+        self.hover = None;
+        if r.start_cols != self.groups[r.idx].cols {
+            self.groups[r.idx].cols = r.start_cols;
+            self.place_panel(r.idx);
+        } else if desktop::alive(self.groups[r.idx].panel) {
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
+                    self.groups[r.idx].panel,
+                    None,
+                    false,
+                );
+            }
+        }
     }
 
     // ---- dropping files on a tab ------------------------------------
@@ -449,6 +666,7 @@ impl App {
                 anchor: g.anchor,
                 opacity: (g.opacity != config::DEFAULT_OPACITY).then_some(g.opacity),
                 color: g.color.map(config::hex_of),
+                cols: (g.cols != config::DEFAULT_COLS).then_some(g.cols),
                 style: g.style.clone(),
             })
             .collect();
@@ -488,6 +706,7 @@ impl App {
             opacity: config::DEFAULT_OPACITY,
             color: None,
             style: config::TabStyle::default(),
+            cols: config::DEFAULT_COLS,
             tab: HWND::default(),
             panel: HWND::default(),
             items: Vec::new(),
@@ -928,6 +1147,8 @@ pub fn respawn() {
         a.hover_tab = None;
         a.drop_hot = None;
         a.drag = None;
+        a.resize = None;
+        a.grip_hot = None;
     });
     create_tabs();
     crate::log!("desktop host now {}; tabs recreated", host.source);

@@ -4,18 +4,22 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, InvalidateRect, ScreenToClient, DT_CENTER, DT_END_ELLIPSIS,
-    DT_SINGLELINE, DT_WORDBREAK, PAINTSTRUCT,
+    DT_SINGLELINE, DT_WORDBREAK, HDC, PAINTSTRUCT,
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetClientRect, GetWindowLongPtrW, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, GWLP_USERDATA, HMENU, LWA_ALPHA, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_PAINT, WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, GetClientRect, GetCursorPos, GetWindowLongPtrW, LoadCursorW,
+    SetCursor, SetLayeredWindowAttributes, SetWindowLongPtrW, GWLP_USERDATA, HMENU, HTCLIENT,
+    IDC_SIZEWE, LWA_ALPHA, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::app::{self, App};
-use crate::config::{CELL_H, CELL_W, PANEL_COLS, PANEL_HEADER, PANEL_PAD};
+use crate::config::{CELL_H, CELL_W, PANEL_GRIP, PANEL_HEADER, PANEL_PAD};
 use crate::render::{self, text_in, with_font};
 
 pub fn create(app: &mut App, idx: usize) -> Option<HWND> {
@@ -55,14 +59,41 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_LBUTTONDOWN => {
+            let _ = app::try_with(|a| {
+                if let Some(i) = index(hwnd) {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    if a.resize_begin(i, pt.x) {
+                        SetCapture(hwnd);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             let _ = app::try_with(|a| {
                 if let Some(i) = index(hwnd) {
                     a.cancel_hide(i);
                     let mut pt = POINT::default();
-                    let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
-                    let _ = ScreenToClient(hwnd, &mut pt);
-                    let hit = a.item_at(i, pt.x, pt.y).map(|n| (i, n));
+                    let _ = GetCursorPos(&mut pt);
+                    if a.resize.is_some() {
+                        a.resize_move();
+                        return;
+                    }
+                    let grip = a.grip_at(i, pt.x, pt.y);
+                    let hot = if grip { Some(i) } else { None };
+                    let hit = if grip {
+                        None
+                    } else {
+                        let mut c = pt;
+                        let _ = ScreenToClient(hwnd, &mut c);
+                        a.item_at(i, c.x, c.y).map(|n| (i, n))
+                    };
+                    if a.grip_hot != hot {
+                        a.grip_hot = hot;
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
                     if a.hover != hit {
                         a.hover = hit;
                         let _ = InvalidateRect(hwnd, None, false);
@@ -76,24 +107,59 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let _ = app::try_with(|a| {
                 if let Some(i) = index(hwnd) {
                     a.hover = None;
+                    a.grip_hot = None;
                     let _ = InvalidateRect(hwnd, None, false);
-                    a.arm_hide(i);
+                    if a.resize.is_none() {
+                        a.arm_hide(i);
+                    }
                 }
             });
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            let resizing = app::try_with(|a| a.resize.is_some()).unwrap_or(false);
             let _ = app::try_with(|a| {
+                if resizing {
+                    a.resize_end();
+                    return;
+                }
                 if let Some(i) = index(hwnd) {
                     let mut pt = POINT::default();
-                    let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+                    let _ = GetCursorPos(&mut pt);
                     let _ = ScreenToClient(hwnd, &mut pt);
                     if let Some(n) = a.item_at(i, pt.x, pt.y) {
                         a.launch(i, n);
                     }
                 }
             });
+            if resizing {
+                let _ = ReleaseCapture();
+            }
             LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            // Capture went away without a matching button-up: undo the resize.
+            let _ = app::try_with(|a| a.resize_cancel());
+            LRESULT(0)
+        }
+        WM_SETCURSOR if (lp.0 as u32 & 0xFFFF) as u32 == HTCLIENT => {
+            let grip = app::try_with(|a| match index(hwnd) {
+                Some(_) if a.resize.is_some() => true,
+                Some(i) => {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    a.grip_at(i, pt.x, pt.y)
+                }
+                None => false,
+            })
+            .unwrap_or(false);
+            if grip {
+                if let Ok(c) = LoadCursorW(None, IDC_SIZEWE) {
+                    let _ = SetCursor(c);
+                }
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_TIMER if wp.0 == 2 => {
             let _ = app::try_with(|a| {
@@ -200,6 +266,8 @@ fn paint(app: &App, hwnd: HWND) {
         line.right -= PANEL_PAD;
         render::fill(hdc, &line, render::rgb(48, 48, 55));
 
+        paint_grips(app, hdc, &rc, idx);
+
         if items.is_empty() {
             let mut r = RECT {
                 left: rc.left + PANEL_PAD,
@@ -222,9 +290,10 @@ fn paint(app: &App, hwnd: HWND) {
         }
 
         let label_font = render::font(12, 400, "Segoe UI", 0);
+        let cols = g.cols.max(1);
         for (i, item) in items.iter().enumerate() {
-            let col = (i as i32) % PANEL_COLS;
-            let row = (i as i32) / PANEL_COLS;
+            let col = (i as i32) % cols;
+            let row = (i as i32) / cols;
             let x = rc.left + PANEL_PAD + col * CELL_W;
             let y = rc.top + PANEL_HEADER + row * CELL_H;
 
@@ -265,5 +334,39 @@ fn paint(app: &App, hwnd: HWND) {
         }
 
         let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+/// Hint for the drag handles: a short bar on each edge that can move.
+fn paint_grips(app: &App, hdc: HDC, rc: &RECT, idx: usize) {
+    let (left, right) = app.grip_edges(idx);
+    if !left && !right {
+        return;
+    }
+    let color = if app.grip_hot == Some(idx) {
+        render::rgb(152, 152, 168)
+    } else {
+        render::rgb(60, 60, 70)
+    };
+    let h = 44;
+    let top = (rc.top + rc.bottom - h) / 2;
+    let (inset, outer) = (PANEL_GRIP - 3, PANEL_GRIP);
+    if left {
+        let g = RECT {
+            left: rc.left + inset,
+            top,
+            right: rc.left + outer,
+            bottom: top + h,
+        };
+        render::round_fill(hdc, &g, 2, color);
+    }
+    if right {
+        let g = RECT {
+            left: rc.right - outer,
+            top,
+            right: rc.right - inset,
+            bottom: top + h,
+        };
+        render::round_fill(hdc, &g, 2, color);
     }
 }
