@@ -793,7 +793,17 @@ fn preview(
             let _ = EndPath(hdc);
             let _ = SelectClipPath(hdc, RGN_AND);
         }
-        tab::paint_face(hdc, &rc, name, accent, style, vertical, false, Bar::Top);
+        tab::paint_face(
+            hdc,
+            &rc,
+            name,
+            accent,
+            style,
+            vertical,
+            false,
+            false,
+            Bar::Top,
+        );
         let _ = RestoreDC(hdc, saved);
     }
 }

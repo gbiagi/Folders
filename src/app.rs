@@ -20,7 +20,7 @@ use crate::config::{
     self, Anchor, Config, Edge, CELL_H, CELL_W, PANEL_COLS, PANEL_HEADER, PANEL_PAD,
 };
 use crate::groups::{self, Item};
-use crate::{desktop, icons, panel, render, shell, tab};
+use crate::{desktop, drop, icons, panel, render, shell, tab};
 
 pub struct Group {
     pub name: String,
@@ -86,6 +86,8 @@ pub struct App {
     pub open: Option<usize>,
     pub hover: Option<(usize, usize)>,
     pub hover_tab: Option<usize>,
+    /// Group whose tab a desktop icon is currently being dragged over.
+    pub drop_hot: Option<usize>,
     pub host: HWND,
     /// Hidden window that owns the hotkeys and the popup menus.
     pub main: HWND,
@@ -147,6 +149,7 @@ impl App {
             open: None,
             hover: None,
             hover_tab: None,
+            drop_hot: None,
             host: HWND::default(),
             main: HWND::default(),
             drag: None,
@@ -213,13 +216,6 @@ impl App {
             self.refresh(idx);
         }
 
-        let tab = self.groups[idx].tab_rect();
-        let size = config::panel_size(self.groups[idx].items.len());
-        let rect = if self.groups[idx].anchor.is_some() {
-            config::panel_rect_free(tab, size)
-        } else {
-            config::panel_rect(self.groups[idx].edge, tab, size)
-        };
         let h = self.groups[idx].panel;
         unsafe {
             let _ = ShowWindow(
@@ -229,15 +225,39 @@ impl App {
         }
         // Place after showing: SetWindowPos(HWND_TOP) on a hidden child does not
         // guarantee the z-order it gets when it becomes visible.
+        self.place_panel(idx);
+        self.open = Some(idx);
+        self.hover = None;
+        crate::log!("open  {idx} {}", self.groups[idx].name);
+    }
+
+    /// Size and position an existing panel for the current item count. The
+    /// panel may already be visible (a drop added items), so placing it is
+    /// enough; `show` reveals it first.
+    fn place_panel(&mut self, idx: usize) {
+        if idx >= self.groups.len() {
+            return;
+        }
+        let h = self.groups[idx].panel;
+        if !desktop::alive(h) {
+            return;
+        }
+        let tab = self.groups[idx].tab_rect();
+        let size = config::panel_size(self.groups[idx].items.len());
+        let rect = if self.groups[idx].anchor.is_some() {
+            config::panel_rect_free(tab, size)
+        } else {
+            config::panel_rect(self.groups[idx].edge, tab, size)
+        };
         desktop::place(h, rect, 16);
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(h, None, false);
+        }
         if std::env::var("FOLDERS_DEBUG").is_ok() {
             crate::log!("panel {h:?} rect={:?} visible={}", window_rect(h), unsafe {
                 IsWindowVisible(h).as_bool()
             });
         }
-        self.open = Some(idx);
-        self.hover = None;
-        crate::log!("open  {idx} {}", self.groups[idx].name);
     }
 
     pub fn hide(&mut self, idx: usize) {
@@ -349,6 +369,70 @@ impl App {
             }
         }
         self.hide(idx);
+    }
+
+    // ---- dropping files on a tab ------------------------------------
+
+    /// Highlight the tab under an OLE drag and show its panel, so the target
+    /// is obvious before the button is released. `None` clears the highlight.
+    pub fn set_drop_hot(&mut self, idx: Option<usize>) {
+        if self.drop_hot == idx {
+            return;
+        }
+        let prev = self.drop_hot;
+        self.drop_hot = idx;
+
+        if let Some(i) = prev.filter(|&i| i < self.groups.len()) {
+            unsafe {
+                let _ =
+                    windows::Win32::Graphics::Gdi::InvalidateRect(self.groups[i].tab, None, false);
+            }
+            if Some(i) != idx {
+                self.arm_hide(i);
+            }
+        }
+        if let Some(i) = idx {
+            if i < self.groups.len() {
+                // A drag never sends WM_MOUSEMOVE to the tab, so the panel has
+                // to be opened here and a stale hide timer disarmed.
+                self.cancel_hide(i);
+                self.show(i);
+                unsafe {
+                    let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
+                        self.groups[i].tab,
+                        None,
+                        false,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Files dropped on a tab: move them into the group's folder and refresh
+    /// the panel. Returns how many items landed.
+    pub fn accept_drop(&mut self, idx: usize, paths: Vec<PathBuf>) -> usize {
+        if idx >= self.groups.len() {
+            return 0;
+        }
+        let dir = self.groups[idx].dir.clone();
+        let name = self.groups[idx].name.clone();
+        let moved = drop::move_paths(&dir, &paths);
+        if moved > 0 {
+            self.refresh(idx);
+            if self.open == Some(idx) && desktop::alive(self.groups[idx].panel) {
+                self.place_panel(idx);
+            }
+            crate::log!("drop: {moved} item(s) into {name}");
+        }
+        moved
+    }
+
+    /// Clear the drop highlight only if this group owns it: `DragLeave` from
+    /// the tab the pointer just left must not undo the next tab's `DragEnter`.
+    pub fn clear_drop_hot(&mut self, idx: usize) {
+        if self.drop_hot == Some(idx) {
+            self.set_drop_hot(None);
+        }
     }
 
     // ---- group management -------------------------------------------
@@ -842,6 +926,7 @@ pub fn respawn() {
         a.open = None;
         a.hover = None;
         a.hover_tab = None;
+        a.drop_hot = None;
         a.drag = None;
     });
     create_tabs();

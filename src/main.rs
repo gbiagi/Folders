@@ -21,6 +21,7 @@ macro_rules! log {
 mod app;
 mod config;
 mod desktop;
+mod drop;
 mod edit;
 mod groups;
 mod icon;
@@ -41,8 +42,8 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
 };
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -125,7 +126,9 @@ unsafe extern "system" fn hotkey_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // OLE (not just COM): RegisterDragDrop and the shell's drag source both
+        // need the apartment and the OLE drag-drop machinery.
+        let _ = OleInitialize(None);
 
         // Single instance: a second copy would duplicate every tab.
         let mutex = CreateMutexW(None, false, w!("Local\\FoldersApp"));
@@ -235,5 +238,6 @@ fn main() {
         }
 
         tray::remove();
+        OleUninitialize();
     }
 }

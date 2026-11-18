@@ -18,15 +18,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetClientRect, GetWindowLongPtrW, SetLayeredWindowAttributes,
     SetWindowLongPtrW, ShowWindow, GWLP_USERDATA, HMENU, LWA_ALPHA, SW_SHOWNOACTIVATE,
-    WM_CAPTURECHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WM_RBUTTONUP, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_CAPTURECHANGED, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_PAINT, WM_RBUTTONUP, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::app::{self, App, Group, MenuCmd};
 use crate::config::{self, Align, Edge, TabStyle};
 use crate::prompt;
 use crate::render::{self, text_in, with_font};
-use crate::{desktop, edit};
+use crate::{desktop, drop, edit};
 
 pub const HOVER_ALPHA: u8 = 245;
 
@@ -71,6 +71,9 @@ pub fn create(app: &mut App, idx: usize) -> Option<HWND> {
     // the group style and has to be applied after the window has its size.
     crate::desktop::place(h, r, 0);
     apply_shape(h, &app.groups[idx].style);
+    // Desktop icons can be dropped straight onto the handle: the files move
+    // into this group's folder.
+    drop::install(h, idx);
     Some(h)
 }
 
@@ -203,6 +206,11 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             LRESULT(0)
         }
+        WM_DESTROY => {
+            // OLE holds a reference to the drop target until it is revoked.
+            drop::remove(hwnd);
+            LRESULT(0)
+        }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
@@ -327,6 +335,7 @@ fn paint(app: &App, hwnd: HWND) {
             &g.style,
             g.vertical(),
             app.hover_tab == Some(idx),
+            app.drop_hot == Some(idx),
             bar_of(g),
         );
 
@@ -369,9 +378,12 @@ pub fn paint_face(
     style: &TabStyle,
     vertical: bool,
     hovered: bool,
+    dropping: bool,
     bar: Bar,
 ) {
-    let bg = if hovered {
+    let bg = if dropping {
+        render::rgb(44, 48, 46)
+    } else if hovered {
         render::rgb(38, 38, 44)
     } else {
         render::rgb(28, 28, 32)
@@ -387,7 +399,31 @@ pub fn paint_face(
     }
     render::fill(hdc, &strip, accent);
 
+    // A drop target answers the drag with a frame, not just a lighter face:
+    // the drag cursor is over the tab and the label alone is easy to miss.
+    if dropping {
+        outline(hdc, rc, accent);
+    }
+
     draw_label(hdc, rc, name, style, vertical);
+}
+
+fn outline(hdc: HDC, rc: &RECT, color: COLORREF) {
+    let t = 2;
+    let band = |l: i32, top: i32, r: i32, bottom: i32| RECT {
+        left: l,
+        top,
+        right: r,
+        bottom,
+    };
+    for edge in [
+        band(rc.left, rc.top, rc.right, rc.top + t),
+        band(rc.left, rc.bottom - t, rc.right, rc.bottom),
+        band(rc.left, rc.top + t, rc.left + t, rc.bottom - t),
+        band(rc.right - t, rc.top + t, rc.right, rc.bottom - t),
+    ] {
+        render::fill(hdc, &edge, color);
+    }
 }
 
 fn draw_label(hdc: HDC, rc: &RECT, name: &str, style: &TabStyle, vertical: bool) {

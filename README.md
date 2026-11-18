@@ -42,6 +42,12 @@ ahead. It ships as a single portable exe for now — see [Packaging](#packaging)
   free tab opens its panel towards whichever side has more room.
 - Clicking an icon launches it with `ShellExecuteEx` (`.lnk` files, `.url`,
   `.exe`, folders, documents).
+- **Dragging a desktop icon onto a tab moves it into that group.** The tab draws
+  an accent frame and opens its panel while the file hovers over it; releasing
+  moves the file into the group's folder, so it leaves the desktop and appears in
+  the panel. A name already taken becomes `name (2).ext`, like Explorer. Items
+  with no file behind them (Recycle Bin, This PC) are refused with the "no entry"
+  cursor. The tab is an OLE drop target, so there is no polling and no hook.
 - Tabs and panels are **children of the desktop** (`Progman` or the `WorkerW`
   that hosts `SHELLDLL_DefView`), so they sit above the wallpaper and desktop
   icons but below normal windows. They never float over games or fullscreen
@@ -74,6 +80,7 @@ instance runs; a second one exits immediately.
 | Move away | Panel hides after ~300 ms |
 | Click a tab | Toggles the panel |
 | Click an icon | Launches it |
+| Drag a desktop icon onto a tab | Moves the file into that group |
 | Drag a tab | Moves the group to a free position; the left/right edge makes it vertical |
 | Right-click a tab | Group menu (see below) |
 | `Ctrl+Alt+Space` | Toggle the first group |
@@ -192,7 +199,7 @@ Group **folders** are only discovered at startup for now.
 
 ## Packaging
 
-The build is a **single portable exe** (`target\release\folders.exe`, ~430 KB,
+The build is a **single portable exe** (`target\release\folders.exe`, ~450 KB,
 static runtime, no installer). That is the recommended shape until the icon and
 the final look are settled:
 
@@ -231,7 +238,7 @@ open:
 
 | Metric | Value |
 |---|---|
-| Binary | ~430 KB (static CRT) |
+| Binary | ~450 KB (static CRT) |
 | Working set | ~11 MB (~3 MB private) |
 | Idle CPU over 10 s | 0.000 s |
 | Threads / handles | 4 / ~184 |
@@ -246,7 +253,10 @@ The single timer is a 2 s watchdog that checks whether the desktop host moved.
   the price of not being a topmost overlay.
 - Layout uses the primary monitor work area; a tab dragged to another monitor
   snaps back to the primary. Per-monitor anchors are on the roadmap.
-- No drag & drop of files into groups and no shell context menu yet.
+- No shell context menu on the icons yet; drag and drop is only
+  desktop → tab (moving icons between groups or out of a group is not supported).
+  Files on another drive are copied and then deleted, so a large folder takes as
+  long as the copy.
 - Windows files new tray icons in the overflow area; drag it onto the taskbar if
   you want it visible all the time.
 - The editor offers four font families; any other installed family is only
@@ -265,10 +275,11 @@ The single timer is a 2 s watchdog that checks whether the desktop host moved.
 | ✅ 2 | Create/rename/reorder groups, free tab anchoring, autostart flag |
 | ✅ 3 | Tab orientation on drag, group editor (name, opacity, colour), Commons Clause licence |
 | ✅ 4 | Tab shape/font/size/alignment, generated tray icon with menu and autostart toggle, portable config |
-| 5 | Drag & drop between groups, shell context menu |
-| 6 | Optional "hide desktop icons" mode with a guaranteed restore |
-| 7 | Per-monitor work areas; Direct2D icons and DPI-crisp rendering |
-| 8 | Installer (Inno Setup or MSI) with a designed icon and code signing |
+| ✅ 5 | Desktop icon → tab drag and drop (OLE drop target), collision-safe moves |
+| 6 | Drag icons between groups and out of a group; shell context menu |
+| 7 | Optional "hide desktop icons" mode with a guaranteed restore |
+| 8 | Per-monitor work areas; Direct2D icons and DPI-crisp rendering |
+| 9 | Installer (Inno Setup or MSI) with a designed icon and code signing |
 
 ## Development notes
 
@@ -281,6 +292,13 @@ The single timer is a 2 s watchdog that checks whether the desktop host moved.
   origin is not `(0,0)` on multi-monitor setups.
 - The z-order must be fixed **after** showing a child: `SetWindowPos(HWND_TOP)`
   on a hidden window does not carry over to the visible state.
+- Drop targets need `OleInitialize`, not just `CoInitializeEx`, plus the
+  `implement` feature of the `windows` crate. `#[implement]` emits
+  `::windows_core::` paths and the OLE trait must be implemented for the
+  generated `<Type>_Impl`, so `windows-core` is a direct dependency.
+- OLE reports `DragLeave` around the next `DragEnter`; clearing the highlight
+  unconditionally would erase the tab the pointer just entered (see
+  `App::clear_drop_hot`).
 - `SHELLDLL_DefView` moves between `Progman` and a top-level `WorkerW` (Win+D,
   wallpaper changes), so the 2 s watchdog compares the current host with the one
   we attached to and rebuilds the windows when it differs.
