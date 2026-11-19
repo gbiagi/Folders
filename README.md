@@ -6,10 +6,11 @@ the group's panel only appears while you are using it.
 
 ![Tabs on the desktop: rounded, pill-shaped and docked](docs/groups-desktop.jpg)
 
-Status: **phase 6** — groups, tabs, panels, icons and launching work; every tab can
+Status: **phase 7** — groups, tabs, panels, icons and launching work; every tab can
 be edited (name, colour, opacity, shape, font, size, weight, label position),
 reordered and dragged anywhere on screen, a panel's grid can be widened or
-narrowed by hand, desktop icons can be dropped onto a tab, and a tray icon
+narrowed by hand, a group can be deleted after a confirmation (its folder goes to
+the Recycle Bin), desktop icons can be dropped onto a tab, and a tray icon
 carries the global actions and the autostart switch. Dragging icons *between*
 groups and the shell context menu are still ahead. It ships as a single portable
 exe for now — see [Packaging](#packaging).
@@ -37,8 +38,8 @@ exe for now — see [Packaging](#packaging).
   centre or the end of the tab. Overrides live in `style` and cost nothing at
   runtime: the silhouette is a window region and the font is created per paint.
 - A **tray icon** shows that Folders is running and carries the few global
-  actions (show the first group, hide all panels, start with Windows, exit).
-  Left click toggles the first group, right click opens the menu.
+  actions (new group, show the first group, hide all panels, start with Windows,
+  exit). Left click toggles the first group, right click opens the menu.
 - Hovering a tab opens that group's **panel** next to it; leaving the tab and
   the panel hides it again after 300 ms. Only one panel is open at a time. A
   free tab opens its panel towards whichever side has more room.
@@ -51,6 +52,12 @@ exe for now — see [Packaging](#packaging).
   only changes over those few pixels.
 - Clicking an icon launches it with `ShellExecuteEx` (`.lnk` files, `.url`,
   `.exe`, folders, documents).
+- **Deleting a group asks first.** Right-click a tab and choose *Delete group...*:
+  the confirmation names the group, counts what is inside and shows the exact
+  path. *Delete* sends the folder and everything in it to the Windows **Recycle
+  Bin**, so it can be restored from there; *Cancel* changes nothing. Only a direct
+  child of the groups root can be removed. Esc, Enter and Alt+F4 all count as
+  Cancel, so a stray keypress can never destroy a group.
 - **Dragging a desktop icon onto a tab moves it into that group.** The tab draws
   an accent frame and opens its panel while the file hovers over it; releasing
   moves the file into the group's folder, so it leaves the desktop and appears in
@@ -93,6 +100,7 @@ instance runs; a second one exits immediately.
 | Drag a desktop icon onto a tab | Moves the file into that group |
 | Drag a tab | Moves the group to a free position; the left/right edge makes it vertical |
 | Right-click a tab | Group menu (see below) |
+| Right-click a tab → Delete group... | Confirms, then moves the group's folder to the Recycle Bin |
 | `Ctrl+Alt+Space` | Toggle the first group |
 | `Ctrl+Alt+H` | Hide all panels |
 | `Ctrl+Alt+Q` | Quit |
@@ -107,6 +115,7 @@ instance runs; a second one exits immediately.
 | Edit... | Opens the editor: rename, collapsed opacity, tab colour, shape and typography |
 | Move up / Move down | Swaps the tab with its neighbour on the same edge |
 | Dock right / left / top / bottom | Puts the tab back on an edge, in slot order |
+| Delete group... | Asks for confirmation, then sends the group's folder to the Recycle Bin |
 
 ![Tab menu over the Work panel](docs/groups-menu.png)
 
@@ -136,6 +145,7 @@ onto the taskbar to keep it beside the clock.
 
 | Item | Result |
 |---|---|
+| New group... | Same prompt as the tab menu; handy after deleting the last group |
 | Show groups | Toggles the first group (same as `Ctrl+Alt+Space`) |
 | Hide all panels | Closes whichever panel is open (`Ctrl+Alt+H`) |
 | Start with Windows | Adds or removes the `Run` entry; the checkmark follows `autostart` |
@@ -183,7 +193,8 @@ the exe instead (see [Packaging](#packaging)).
 - `groups[]` — `folder` name plus its position. `anchor: null` means docked to
   `edge` at `slot`; an `anchor` is a work-area-relative offset (top-left of the
   tab) and survives monitor or taskbar changes by being clamped back on screen.
-  Two groups on the same edge with different slots stack along it.
+  Two groups on the same edge with different slots stack along it. Deleting a
+  group removes its entry here once its folder has been recycled.
 - `opacity` — opacity of the collapsed tab in percent (`30`–`100`, default `75`);
   omitted while the default applies.
 - `color` — tab accent as `"#rrggbb"`; `null` (or omitted) uses the per-slot
@@ -292,10 +303,11 @@ The single timer is a 2 s watchdog that checks whether the desktop host moved.
 | ✅ 4 | Tab shape/font/size/alignment, generated tray icon with menu and autostart toggle, portable config |
 | ✅ 5 | Desktop icon → tab drag and drop (OLE drop target), collision-safe moves |
 | ✅ 6 | Resizable panel grid: drag a panel's outer edge, per-group `cols` |
-| 7 | Drag icons between groups and out of a group; shell context menu |
-| 8 | Optional "hide desktop icons" mode with a guaranteed restore |
-| 9 | Per-monitor work areas; Direct2D icons and DPI-crisp rendering |
-| 10 | Installer (Inno Setup or MSI) with a designed icon and code signing |
+| ✅ 7 | Delete a group: confirmation dialog, folder to the Recycle Bin, tabs rebuilt |
+| 8 | Drag icons between groups and out of a group; shell context menu |
+| 9 | Optional "hide desktop icons" mode with a guaranteed restore |
+| 10 | Per-monitor work areas; Direct2D icons and DPI-crisp rendering |
+| 11 | Installer (Inno Setup or MSI) with a designed icon and code signing |
 
 ## Development notes
 
@@ -359,6 +371,20 @@ The single timer is a 2 s watchdog that checks whether the desktop host moved.
   `maybe_hide` accepts an 8 px border around the panel: a release lands exactly
   on the outer edge (the width snaps under the cursor), and without the margin
   the panel would disappear the moment the button comes up.
+- Group deletion is `SHFileOperationW(FO_DELETE)` with `FOF_ALLOWUNDO` and the
+  shell's own UI off (`FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI`), so the
+  folder and its contents land in the Recycle Bin and our dialog reports any
+  error. `SHFILEOPSTRUCTW.fFlags` is a 16-bit field even though the constants are
+  32-bit, and `pFrom` is a double-null-terminated list because the same call can
+  take several paths.
+- `prompt::confirm` is the text prompt's window with a second layout: body text
+  instead of the `EDIT`, a red action button, and Enter treated as Cancel so only
+  a click on *Delete* can confirm. `prompt::alert` is the same popup with a single
+  button.
+- Every tab and panel stores its group index in `GWLP_USERDATA`, and every drop
+  target stores one too, so deleting a group destroys and recreates all remaining
+  tabs (`App::rebuild`) instead of renumbering anything. `respawn` reuses it after
+  an Explorer restart.
 
 ## License
 

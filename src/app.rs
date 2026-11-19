@@ -10,9 +10,9 @@ use std::path::PathBuf;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetForegroundWindow, GetWindowRect,
-    IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, TrackPopupMenu, HMENU,
-    MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, SW_HIDE, TPM_LEFTALIGN,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, DestroyWindow, GetCursorPos, GetForegroundWindow,
+    GetWindowRect, IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, TrackPopupMenu,
+    HMENU, MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, SW_HIDE, TPM_LEFTALIGN,
     TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN,
 };
 
@@ -320,7 +320,42 @@ impl App {
         }
     }
 
+    /// Destroy and recreate every tab (and close the open panel). Window user
+    /// data and the OLE drop targets all hold a group index, so removing a
+    /// group rebuilds them instead of renumbering in place.
+    pub fn rebuild(&mut self) {
+        for g in self.groups.iter_mut() {
+            if desktop::alive(g.tab) {
+                unsafe {
+                    let _ = DestroyWindow(g.tab);
+                }
+            }
+            if desktop::alive(g.panel) {
+                unsafe {
+                    let _ = DestroyWindow(g.panel);
+                }
+            }
+            g.tab = HWND::default();
+            g.panel = HWND::default();
+        }
+        self.open = None;
+        self.hover = None;
+        self.hover_tab = None;
+        self.drop_hot = None;
+        self.drag = None;
+        self.resize = None;
+        self.grip_hot = None;
+        for i in 0..self.groups.len() {
+            if let Some(h) = tab::create(self, i) {
+                self.groups[i].tab = h;
+            }
+        }
+    }
+
     pub fn toggle(&mut self, idx: usize) {
+        if idx >= self.groups.len() {
+            return;
+        }
         if self.is_open(idx) && unsafe { IsWindowVisible(self.groups[idx].panel).as_bool() } {
             self.hide(idx);
         } else {
@@ -722,6 +757,48 @@ impl App {
         Ok(idx)
     }
 
+    /// Send the group's folder to the Recycle Bin and drop its tab. The folder
+    /// goes first: when the shell refuses, nothing changes and the caller can
+    /// show the message.
+    pub fn delete_group(&mut self, idx: usize) -> Result<(), String> {
+        let g = match self.groups.get(idx) {
+            Some(g) => g,
+            None => return Err("Group not found".to_string()),
+        };
+        let dir = g.dir.clone();
+        let name = g.name.clone();
+
+        // Only a direct child of the groups root may be removed. Names are
+        // validated, but this also guards a hand-edited or odd config.
+        let root = self.cfg.root_path();
+        if dir.parent() != Some(root.as_path()) {
+            return Err(format!(
+                "{} is not directly inside the groups folder, so Folders will not delete it.",
+                dir.display()
+            ));
+        }
+        // A folder removed outside the app has nothing left to recycle; the tab
+        // can still go.
+        if dir.is_dir() {
+            shell::recycle(&dir)?;
+        }
+
+        self.hide(idx);
+        let gone = self.groups.remove(idx);
+        unsafe {
+            if desktop::alive(gone.tab) {
+                let _ = DestroyWindow(gone.tab);
+            }
+            if desktop::alive(gone.panel) {
+                let _ = DestroyWindow(gone.panel);
+            }
+        }
+        self.rebuild();
+        self.save();
+        crate::log!("group deleted: {name} ({})", dir.display());
+        Ok(())
+    }
+
     /// Apply the editor: rename the folder when the name changed, plus the
     /// tab style, collapsed-opacity and accent-colour settings.
     pub fn edit_group(
@@ -970,12 +1047,14 @@ pub enum MenuCmd {
     MoveUp,
     MoveDown,
     Dock(Edge),
+    Delete,
 }
 
 const MENU_NEW: usize = 10;
 const MENU_EDIT: usize = 11;
 const MENU_UP: usize = 12;
 const MENU_DOWN: usize = 13;
+const MENU_DELETE: usize = 14;
 const MENU_DOCK_RIGHT: usize = 20;
 const MENU_DOCK_LEFT: usize = 21;
 const MENU_DOCK_TOP: usize = 22;
@@ -1044,6 +1123,8 @@ pub fn show_menu(owner: HWND, st: &MenuState) -> Option<MenuCmd> {
             "Dock bottom",
             check(!st.anchored && st.edge == Edge::Bottom),
         );
+        sep(menu);
+        add(menu, MENU_DELETE, "Delete group...", MENU_ITEM_FLAGS(0));
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -1077,6 +1158,7 @@ pub fn show_menu(owner: HWND, st: &MenuState) -> Option<MenuCmd> {
             MENU_DOCK_LEFT => Some(MenuCmd::Dock(Edge::Left)),
             MENU_DOCK_TOP => Some(MenuCmd::Dock(Edge::Top)),
             MENU_DOCK_BOTTOM => Some(MenuCmd::Dock(Edge::Bottom)),
+            MENU_DELETE => Some(MenuCmd::Delete),
             _ => None,
         }
     }
@@ -1127,30 +1209,9 @@ pub fn create_tabs() {
 pub fn respawn() {
     let host = desktop::find_host();
     with(|a| {
-        for g in a.groups.iter_mut() {
-            if desktop::alive(g.tab) {
-                unsafe {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(g.tab);
-                }
-            }
-            if desktop::alive(g.panel) {
-                unsafe {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(g.panel);
-                }
-            }
-            g.tab = HWND::default();
-            g.panel = HWND::default();
-        }
         a.host = host.parent;
-        a.open = None;
-        a.hover = None;
-        a.hover_tab = None;
-        a.drop_hot = None;
-        a.drag = None;
-        a.resize = None;
-        a.grip_hot = None;
+        a.rebuild();
     });
-    create_tabs();
     crate::log!("desktop host now {}; tabs recreated", host.source);
 }
 

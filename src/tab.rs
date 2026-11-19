@@ -239,10 +239,13 @@ fn menu(idx: usize) {
         MenuCmd::Dock(edge) => {
             let _ = app::try_with(|a| a.dock(idx, edge));
         }
+        MenuCmd::Delete => delete_group(idx),
     }
 }
 
-fn new_group() {
+/// Ask for a name and create the group. Also reachable from the tray menu, so a
+/// window with no tabs left is not a dead end.
+pub fn new_group() {
     let mut note: Option<String> = None;
     for _ in 0..3 {
         let name = match prompt::ask("New group", "", note.as_deref()) {
@@ -253,6 +256,45 @@ fn new_group() {
             Ok(_) => return,
             Err(e) => note = Some(e),
         }
+    }
+}
+
+/// Delete a group: confirm with the item count, then send its folder to the
+/// Recycle Bin. Nothing is removed until the shell accepts the folder.
+fn delete_group(idx: usize) {
+    let info =
+        app::try_with(|a| a.groups.get(idx).map(|g| (g.name.clone(), g.dir.clone()))).flatten();
+    let (name, dir) = match info {
+        Some(v) => v,
+        None => return,
+    };
+
+    // The panel's own count, so the confirmation is concrete. A folder that has
+    // already disappeared has nothing to recycle; only the tab goes.
+    let body = if dir.is_dir() {
+        let count = crate::groups::scan(&dir).items.len();
+        let subject = match count {
+            0 => "The empty folder".to_string(),
+            1 => "The folder and its 1 item".to_string(),
+            n => format!("The folder and its {n} items"),
+        };
+        format!(
+            "{subject} will move to the Recycle Bin; you can restore everything from there.\n\n{}",
+            dir.display()
+        )
+    } else {
+        format!(
+            "The folder is already gone, so only the tab will be removed.\n\n{}",
+            dir.display()
+        )
+    };
+    if !prompt::confirm(&format!("Delete \"{name}\"?"), &body, "Delete") {
+        return;
+    }
+
+    match app::try_with(|a| a.delete_group(idx)).unwrap_or(Err("Folders is busy".to_string())) {
+        Ok(()) => {}
+        Err(e) => prompt::alert(&format!("Could not delete \"{name}\""), &e),
     }
 }
 

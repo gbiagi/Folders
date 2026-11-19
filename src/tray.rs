@@ -1,5 +1,5 @@
 //! Notification-area icon: a way to see that Folders is running and reach the
-//! few global actions (show groups, hide all, autostart, exit).
+//! few global actions (new group, show groups, hide all, autostart, exit).
 //!
 //! The icon is owned by a hidden window of class `FoldersTray`; the tray menu
 //! runs a nested message loop, so the `App` borrow is taken only before and
@@ -27,10 +27,11 @@ use crate::icon;
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_TRAY_MENU: u32 = WM_APP + 2;
-const MENU_SHOW: usize = 1;
-const MENU_HIDE: usize = 2;
-const MENU_AUTOSTART: usize = 3;
-const MENU_EXIT: usize = 4;
+const MENU_NEW: usize = 1;
+const MENU_SHOW: usize = 2;
+const MENU_HIDE: usize = 3;
+const MENU_AUTOSTART: usize = 4;
+const MENU_EXIT: usize = 5;
 
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
@@ -150,6 +151,7 @@ fn menu(owner: HWND) {
             Ok(m) => m,
             Err(_) => return,
         };
+        add_item(menu, MENU_NEW, "New group...", MENU_ITEM_FLAGS(0));
         add_item(menu, MENU_SHOW, "Show groups", MENU_ITEM_FLAGS(0));
         add_item(menu, MENU_HIDE, "Hide all panels", MENU_ITEM_FLAGS(0));
         append(menu, MF_SEPARATOR, 0, "");
@@ -189,6 +191,7 @@ fn menu(owner: HWND) {
         }
 
         match cmd as usize {
+            MENU_NEW => crate::tab::new_group(),
             MENU_SHOW => {
                 let _ = app::try_with(|a| a.show(0));
             }

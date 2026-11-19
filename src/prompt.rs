@@ -1,17 +1,20 @@
-//! A tiny modal text prompt (the Windows dialog templates are not worth the
-//! trouble here): dark popup with an `EDIT` control, Enter saves, Esc cancels.
+//! Tiny modal dialogs in the app's own style: the one-line text prompt used by
+//! "New group" and "Edit", plus the confirmation and alert shown around
+//! deleting a group. The Windows dialog templates are not worth the trouble
+//! here: a dark popup, a few hand-drawn buttons and a nested message loop.
 //!
-//! `ask()` runs a nested message loop, so callers must not hold the `App`
-//! borrow while the prompt is open.
+//! Every entry point runs that loop, so callers must not hold the `App` borrow
+//! while a dialog is open.
 
 use std::cell::{Cell, RefCell};
 use std::mem::transmute;
 
-use windows::core::w;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW, InvalidateRect,
-    MonitorFromPoint, SetBkColor, SetTextColor, HBRUSH, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MonitorFromPoint, ScreenToClient, SetBkColor, SetTextColor, DT_CENTER, DT_END_ELLIPSIS,
+    DT_SINGLELINE, DT_WORDBREAK, HBRUSH, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     PAINTSTRUCT,
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -20,42 +23,58 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetClientRect, GetMessageW, GetParent, GetWindowLongPtrW, GetWindowTextW, PostQuitMessage,
-    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
-    TranslateMessage, GWLP_USERDATA, GWLP_WNDPROC, HMENU, MSG, SW_SHOW, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_QUIT, WM_SETFONT, WNDPROC, WS_CHILD, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+    GetClientRect, GetCursorPos, GetMessageW, GetParent, GetWindowLongPtrW, GetWindowTextW,
+    PostQuitMessage, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW,
+    ShowWindow, TranslateMessage, GWLP_USERDATA, GWLP_WNDPROC, HMENU, MSG, SW_SHOW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_QUIT, WM_SETFONT, WNDPROC,
+    WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 
 use crate::render::{self, with_font};
 
 const W: i32 = 430;
-const H: i32 = 186;
+const TEXT_H: i32 = 186;
+const CONFIRM_H: i32 = 252;
 const EDIT_H: i32 = 26;
 
-const SAVE: (i32, i32, i32, i32) = (326, 132, 408, 164);
-const CANCEL: (i32, i32, i32, i32) = (232, 132, 314, 164);
+/// Both layouts put their buttons on the bottom edge, so one hit test serves
+/// the text prompt and the confirmation.
+fn cancel_rect(h: i32) -> (i32, i32, i32, i32) {
+    (232, h - 54, 314, h - 22)
+}
+
+fn action_rect(h: i32) -> (i32, i32, i32, i32) {
+    (326, h - 54, 408, h - 22)
+}
 
 type Proc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 
 thread_local! {
     static OUT: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// 0 = nothing chosen yet, 1 = cancel, 2 = the action button.
+    static CHOICE: Cell<u8> = const { Cell::new(0) };
     static DONE: Cell<bool> = const { Cell::new(false) };
 }
 
-struct Prompt {
+struct Dialog {
     edit: HWND,
-    font: windows::Win32::Graphics::Gdi::HFONT,
+    font: HFONT,
     brush: HBRUSH,
     title: String,
-    note: String,
-    hover: u8, // 0 none, 1 cancel, 2 save
+    /// Hint line for the text prompt; the consequence text for a confirmation.
+    body: String,
+    action: String,
+    hover: u8, // 0 none, 1 cancel, 2 action
     old_edit_proc: WNDPROC,
+    /// The action destroys something: paint its button red.
+    danger: bool,
+    /// One button only, with nothing to cancel.
+    single: bool,
 }
 
-fn state(hwnd: HWND) -> Option<&'static mut Prompt> {
-    let p = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut Prompt;
+fn state(hwnd: HWND) -> Option<&'static mut Dialog> {
+    let p = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut Dialog;
     if p.is_null() {
         None
     } else {
@@ -65,13 +84,51 @@ fn state(hwnd: HWND) -> Option<&'static mut Prompt> {
 
 /// Ask for one line of text. Returns `None` when the user cancels.
 pub fn ask(title: &str, initial: &str, note: Option<&str>) -> Option<String> {
+    match open(
+        title,
+        note.unwrap_or(""),
+        "Save",
+        false,
+        false,
+        Some(initial),
+    ) {
+        Some(2) => OUT.with(|o| o.borrow_mut().take()),
+        _ => None,
+    }
+}
+
+/// Ask before something irreversible. True only when the action was chosen.
+pub fn confirm(title: &str, body: &str, action: &str) -> bool {
+    open(title, body, action, true, false, None) == Some(2)
+}
+
+/// Report a failure with a single "OK" button.
+pub fn alert(title: &str, body: &str) {
+    let _ = open(title, body, "OK", false, true, None);
+}
+
+/// Create the popup, run its loop and return the button that closed it:
+/// `Some(2)` action, `Some(1)` cancel, `None` when the loop was interrupted
+/// (quit). A text prompt passes `initial`, which also adds the `EDIT` control
+/// and makes the window shorter.
+fn open(
+    title: &str,
+    body: &str,
+    action: &str,
+    danger: bool,
+    single: bool,
+    initial: Option<&str>,
+) -> Option<u8> {
     unsafe {
         DONE.with(|d| d.set(false));
+        CHOICE.with(|c| c.set(0));
         OUT.with(|o| *o.borrow_mut() = None);
+
+        let height = if initial.is_some() { TEXT_H } else { CONFIRM_H };
 
         // Centre on the monitor the cursor is on.
         let mut pt = POINT::default();
-        let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+        let _ = GetCursorPos(&mut pt);
         let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -80,7 +137,7 @@ pub fn ask(title: &str, initial: &str, note: Option<&str>) -> Option<String> {
         let _ = GetMonitorInfoW(mon, &mut mi);
         let wa = mi.rcWork;
         let x = wa.left + (wa.right - wa.left - W) / 2;
-        let y = wa.top + (wa.bottom - wa.top - H) / 2;
+        let y = wa.top + (wa.bottom - wa.top - height) / 2;
 
         let win = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -90,7 +147,7 @@ pub fn ask(title: &str, initial: &str, note: Option<&str>) -> Option<String> {
             x,
             y,
             W,
-            H,
+            height,
             HWND::default(),
             HMENU::default(),
             crate::instance(),
@@ -100,44 +157,54 @@ pub fn ask(title: &str, initial: &str, note: Option<&str>) -> Option<String> {
 
         let font = render::font(14, 400, "Segoe UI", 0);
         let brush = CreateSolidBrush(render::rgb(44, 44, 52));
-        let edit = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("EDIT"),
-            w!(""),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(0x0080), // ES_AUTOHSCROLL
-            30,
-            58,
-            W - 60,
-            EDIT_H,
-            win,
-            HMENU(1 as *mut core::ffi::c_void),
-            crate::instance(),
-            None,
-        )
-        .ok()?;
 
-        let st = Box::into_raw(Box::new(Prompt {
+        let mut edit = HWND::default();
+        if initial.is_some() {
+            edit = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("EDIT"),
+                w!(""),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(0x0080), // ES_AUTOHSCROLL
+                30,
+                58,
+                W - 60,
+                EDIT_H,
+                win,
+                HMENU(1 as *mut core::ffi::c_void),
+                crate::instance(),
+                None,
+            )
+            .ok()?;
+        }
+
+        let st = Box::into_raw(Box::new(Dialog {
             edit,
             font,
             brush,
             title: title.to_string(),
-            note: note.unwrap_or("").to_string(),
+            body: body.to_string(),
+            action: action.to_string(),
             hover: 0,
             old_edit_proc: None,
+            danger,
+            single,
         }));
         SetWindowLongPtrW(win, GWLP_USERDATA, st as isize);
 
-        let prev = SetWindowLongPtrW(edit, GWLP_WNDPROC, transmute::<Proc, isize>(edit_proc));
-        (*st).old_edit_proc = transmute::<isize, WNDPROC>(prev);
-
-        let initial_w = crate::util::wide_str(initial);
-        let _ = SetWindowTextW(edit, windows::core::PCWSTR(initial_w.as_ptr()));
-        SendMessageW(edit, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-        SendMessageW(edit, 0x00B1, WPARAM(0), LPARAM(-1)); // EM_SETSEL: select all
+        if !edit.is_invalid() {
+            let prev = SetWindowLongPtrW(edit, GWLP_WNDPROC, transmute::<Proc, isize>(edit_proc));
+            (*st).old_edit_proc = transmute::<isize, WNDPROC>(prev);
+            if let Some(initial) = initial {
+                let text = crate::util::wide_str(initial);
+                let _ = SetWindowTextW(edit, PCWSTR(text.as_ptr()));
+            }
+            SendMessageW(edit, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+            SendMessageW(edit, 0x00B1, WPARAM(0), LPARAM(-1)); // EM_SETSEL: select all
+        }
 
         let _ = ShowWindow(win, SW_SHOW);
         let _ = SetForegroundWindow(win);
-        let _ = SetFocus(edit);
+        let _ = SetFocus(if edit.is_invalid() { win } else { edit });
 
         let mut msg = MSG::default();
         while !DONE.with(|d| d.get()) {
@@ -157,17 +224,22 @@ pub fn ask(title: &str, initial: &str, note: Option<&str>) -> Option<String> {
             // Quit or a lost window: clean up whatever is left.
             let _ = DestroyWindow(win);
         }
-        OUT.with(|o| o.borrow_mut().take())
+        match CHOICE.with(|c| c.get()) {
+            0 => None,
+            n => Some(n),
+        }
     }
 }
 
-unsafe fn finish(win: HWND, ok: bool) {
-    if ok {
-        let text = state(win).map(|s| read_text(s.edit)).unwrap_or_default();
-        OUT.with(|o| *o.borrow_mut() = Some(text));
-    } else {
-        OUT.with(|o| *o.borrow_mut() = None);
+unsafe fn finish(win: HWND, choice: u8) {
+    if choice == 2 {
+        if let Some(s) = state(win) {
+            if !s.edit.is_invalid() {
+                OUT.with(|o| *o.borrow_mut() = Some(read_text(s.edit)));
+            }
+        }
     }
+    CHOICE.with(|c| c.set(choice));
     DONE.with(|d| d.set(true));
     let _ = DestroyWindow(win);
 }
@@ -186,11 +258,11 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     if msg == WM_KEYDOWN {
         let vk = wp.0 as u16;
         if vk == VK_RETURN.0 {
-            finish(parent, true);
+            finish(parent, 2);
             return LRESULT(0);
         }
         if vk == VK_ESCAPE.0 {
-            finish(parent, false);
+            finish(parent, 1);
             return LRESULT(0);
         }
     }
@@ -215,13 +287,13 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_MOUSEMOVE => {
             if let Some(s) = state(hwnd) {
                 let mut pt = POINT::default();
-                let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+                let _ = GetCursorPos(&mut pt);
                 let mut rc = RECT::default();
                 let _ = GetClientRect(hwnd, &mut rc);
-                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
-                let hover = if in_rect(&pt, SAVE) {
+                let _ = ScreenToClient(hwnd, &mut pt);
+                let hover = if in_rect(&pt, action_rect(rc.bottom)) {
                     2
-                } else if in_rect(&pt, CANCEL) {
+                } else if !s.single && in_rect(&pt, cancel_rect(rc.bottom)) {
                     1
                 } else {
                     0
@@ -244,16 +316,18 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            if state(hwnd).is_some() {
+            if let Some(s) = state(hwnd) {
                 let mut pt = POINT::default();
-                let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
-                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
-                if in_rect(&pt, SAVE) {
-                    finish(hwnd, true);
-                } else if in_rect(&pt, CANCEL) {
-                    finish(hwnd, false);
-                } else if let Some(s) = state(hwnd) {
-                    let _ = SetFocus(s.edit);
+                let _ = GetCursorPos(&mut pt);
+                let _ = ScreenToClient(hwnd, &mut pt);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                if in_rect(&pt, action_rect(rc.bottom)) {
+                    finish(hwnd, 2);
+                } else if !s.single && in_rect(&pt, cancel_rect(rc.bottom)) {
+                    finish(hwnd, 1);
+                } else {
+                    let _ = SetFocus(if s.edit.is_invalid() { hwnd } else { s.edit });
                 }
             }
             LRESULT(0)
@@ -261,17 +335,29 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_ACTIVATE => {
             if wp.0 & 0xFFFF != 0 {
                 if let Some(s) = state(hwnd) {
-                    let _ = SetFocus(s.edit);
+                    let _ = SetFocus(if s.edit.is_invalid() { hwnd } else { s.edit });
                 }
             }
             LRESULT(0)
         }
+        WM_KEYDOWN => {
+            // The text prompt's EDIT eats these; a confirmation has nowhere to
+            // type, and Enter must not trigger the destructive button.
+            if state(hwnd).map(|s| s.edit.is_invalid()).unwrap_or(false) {
+                let vk = wp.0 as u16;
+                if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 {
+                    finish(hwnd, 1);
+                    return LRESULT(0);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_CLOSE => {
-            finish(hwnd, false);
+            finish(hwnd, 1);
             LRESULT(0)
         }
         WM_DESTROY => {
-            let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Prompt;
+            let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Dialog;
             if !p.is_null() {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 let st = Box::from_raw(p);
@@ -328,44 +414,79 @@ fn paint(hwnd: HWND) {
                 &st.title,
                 &mut t,
                 render::rgb(232, 232, 240),
-                windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(0),
+                DT_SINGLELINE | DT_END_ELLIPSIS,
             );
         });
 
-        // Field plate behind the EDIT control.
-        let plate = RECT {
-            left: 22,
-            top: 52,
-            right: rc.right - 22,
-            bottom: 90,
-        };
-        render::round_fill(hdc, &plate, 8, render::rgb(44, 44, 52));
-
-        // Error note or hint line.
-        let (msg, color) = if st.note.is_empty() {
-            ("Enter to save · Esc to cancel", render::rgb(132, 132, 146))
+        if st.edit.is_invalid() {
+            // Confirmation: the consequence, then the exact folder path.
+            let mut body = RECT {
+                left: 22,
+                top: 56,
+                right: rc.right - 22,
+                bottom: rc.bottom - 66,
+            };
+            let f = render::font(13, 400, "Segoe UI", 0);
+            with_font(hdc, f, || {
+                render::text_in(
+                    hdc,
+                    &st.body,
+                    &mut body,
+                    render::rgb(198, 198, 210),
+                    DT_WORDBREAK,
+                );
+            });
         } else {
-            (st.note.as_str(), render::rgb(232, 140, 140))
-        };
-        let mut nr = RECT {
-            left: 22,
-            top: 96,
-            right: rc.right - 22,
-            bottom: 114,
-        };
-        let f = render::font(12, 400, "Segoe UI", 0);
-        with_font(hdc, f, || {
-            render::text_in(
-                hdc,
-                msg,
-                &mut nr,
-                color,
-                windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(0),
-            );
-        });
+            // Field plate behind the EDIT control.
+            let plate = RECT {
+                left: 22,
+                top: 52,
+                right: rc.right - 22,
+                bottom: 90,
+            };
+            render::round_fill(hdc, &plate, 8, render::rgb(44, 44, 52));
 
-        button(hdc, CANCEL, "Cancel", st.hover == 1, false);
-        button(hdc, SAVE, "Save", st.hover == 2, true);
+            // Error note or hint line.
+            let (msg, color) = if st.body.is_empty() {
+                ("Enter to save · Esc to cancel", render::rgb(132, 132, 146))
+            } else {
+                (st.body.as_str(), render::rgb(232, 140, 140))
+            };
+            let mut nr = RECT {
+                left: 22,
+                top: 96,
+                right: rc.right - 22,
+                bottom: 114,
+            };
+            let f = render::font(12, 400, "Segoe UI", 0);
+            with_font(hdc, f, || {
+                render::text_in(hdc, msg, &mut nr, color, DT_SINGLELINE);
+            });
+        }
+
+        if st.single {
+            button(
+                hdc,
+                action_rect(rc.bottom),
+                &st.action,
+                st.hover == 2,
+                Tone::Accent,
+            );
+        } else {
+            let tone = if st.danger {
+                Tone::Danger
+            } else {
+                Tone::Accent
+            };
+            button(
+                hdc,
+                cancel_rect(rc.bottom),
+                "Cancel",
+                st.hover == 1,
+                Tone::Plain,
+            );
+            button(hdc, action_rect(rc.bottom), &st.action, st.hover == 2, tone);
+        }
 
         let _ = EndPaint(hwnd, &ps);
     }
@@ -394,23 +515,29 @@ fn edge(hdc: HDC, rc: &RECT, c: COLORREF) {
     render::fill(hdc, &right, c);
 }
 
-fn button(hdc: HDC, r: (i32, i32, i32, i32), text: &str, hovered: bool, accent: bool) {
+#[derive(Clone, Copy)]
+enum Tone {
+    Plain,
+    /// The dialog's primary action ("Save", "OK").
+    Accent,
+    /// The action destroys something ("Delete").
+    Danger,
+}
+
+fn button(hdc: HDC, r: (i32, i32, i32, i32), text: &str, hovered: bool, tone: Tone) {
     let rc = RECT {
         left: r.0,
         top: r.1,
         right: r.2,
         bottom: r.3,
     };
-    let (bg, fg) = if accent {
-        if hovered {
-            (render::rgb(146, 132, 255), render::rgb(255, 255, 255))
-        } else {
-            (render::rgb(124, 108, 240), render::rgb(255, 255, 255))
-        }
-    } else if hovered {
-        (render::rgb(66, 66, 78), render::rgb(232, 232, 240))
-    } else {
-        (render::rgb(50, 50, 60), render::rgb(214, 214, 224))
+    let (bg, fg) = match (tone, hovered) {
+        (Tone::Danger, true) => (render::rgb(206, 76, 76), render::rgb(255, 255, 255)),
+        (Tone::Danger, false) => (render::rgb(176, 56, 56), render::rgb(255, 255, 255)),
+        (Tone::Accent, true) => (render::rgb(146, 132, 255), render::rgb(255, 255, 255)),
+        (Tone::Accent, false) => (render::rgb(124, 108, 240), render::rgb(255, 255, 255)),
+        (Tone::Plain, true) => (render::rgb(66, 66, 78), render::rgb(232, 232, 240)),
+        (Tone::Plain, false) => (render::rgb(50, 50, 60), render::rgb(214, 214, 224)),
     };
     render::round_fill(hdc, &rc, 8, bg);
 
@@ -420,12 +547,6 @@ fn button(hdc: HDC, r: (i32, i32, i32, i32), text: &str, hovered: bool, accent: 
     };
     let f = render::font(13, 500, "Segoe UI", 0);
     with_font(hdc, f, || {
-        render::text_in(
-            hdc,
-            text,
-            &mut label,
-            fg,
-            windows::Win32::Graphics::Gdi::DT_CENTER | windows::Win32::Graphics::Gdi::DT_SINGLELINE,
-        );
+        render::text_in(hdc, text, &mut label, fg, DT_CENTER | DT_SINGLELINE);
     });
 }
