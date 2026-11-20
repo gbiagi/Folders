@@ -5,10 +5,10 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, DestroyWindow, GetCursorPos, GetForegroundWindow,
     GetWindowRect, IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, TrackPopupMenu,
@@ -107,6 +107,10 @@ pub struct App {
     pub resize: Option<PanelResize>,
     /// Panel whose resize grip the cursor is on, for the hint colour.
     pub grip_hot: Option<usize>,
+    /// Panel whose header folder button is under the cursor.
+    pub folder_hot: Option<usize>,
+    /// An item menu is up: the panel must not auto-hide underneath it.
+    pub menu_open: bool,
 }
 
 thread_local! {
@@ -171,6 +175,8 @@ impl App {
             drag: None,
             resize: None,
             grip_hot: None,
+            folder_hot: None,
+            menu_open: false,
         }
     }
 
@@ -305,6 +311,9 @@ impl App {
         if self.grip_hot == Some(idx) {
             self.grip_hot = None;
         }
+        if self.folder_hot == Some(idx) {
+            self.folder_hot = None;
+        }
         if self.resize.as_ref().map(|r| r.idx) == Some(idx) {
             let start = self.resize.take().map(|r| r.start_cols);
             if start.is_some_and(|c| c != self.groups[idx].cols) {
@@ -345,6 +354,8 @@ impl App {
         self.drag = None;
         self.resize = None;
         self.grip_hot = None;
+        self.folder_hot = None;
+        self.menu_open = false;
         for i in 0..self.groups.len() {
             if let Some(h) = tab::create(self, i) {
                 self.groups[i].tab = h;
@@ -364,9 +375,10 @@ impl App {
     }
 
     /// Arm the "mouse left" grace timer on this group's panel. Never while a
-    /// resize drag owns the capture: the panel must stay put.
+    /// resize drag owns the capture or an item menu is up: the panel must stay
+    /// put.
     pub fn arm_hide(&self, idx: usize) {
-        if self.resize.is_some() {
+        if self.resize.is_some() || self.menu_open {
             return;
         }
         let h = self.groups[idx].panel;
@@ -387,7 +399,7 @@ impl App {
     }
 
     pub fn maybe_hide(&mut self, idx: usize) {
-        if self.resize.is_some() {
+        if self.resize.is_some() || self.menu_open {
             return;
         }
         let h = self.groups[idx].panel;
@@ -1060,71 +1072,89 @@ const MENU_DOCK_LEFT: usize = 21;
 const MENU_DOCK_TOP: usize = 22;
 const MENU_DOCK_BOTTOM: usize = 23;
 
+#[derive(Clone, Copy, Debug)]
+pub enum ItemCmd {
+    Open,
+    RunAs,
+    OpenWith,
+    Reveal,
+    Properties,
+}
+
+const ITEM_OPEN: usize = 30;
+const ITEM_RUNAS: usize = 31;
+const ITEM_OPENWITH: usize = 32;
+const ITEM_REVEAL: usize = 33;
+const ITEM_PROPS: usize = 34;
+
+fn menu_item(menu: HMENU, id: usize, label: &str, extra: MENU_ITEM_FLAGS) {
+    let w = crate::util::wide_str(label);
+    unsafe {
+        let _ = AppendMenuW(menu, MF_STRING | extra, id, PCWSTR(w.as_ptr()));
+    }
+}
+
+fn menu_separator(menu: HMENU) {
+    unsafe {
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    }
+}
+
+fn menu_check(on: bool) -> MENU_ITEM_FLAGS {
+    if on {
+        MF_CHECKED
+    } else {
+        MENU_ITEM_FLAGS(0)
+    }
+}
+
+fn menu_gray(enabled: bool) -> MENU_ITEM_FLAGS {
+    if enabled {
+        MENU_ITEM_FLAGS(0)
+    } else {
+        MF_GRAYED
+    }
+}
+
 /// Show the tab context menu at the cursor. Must be called without a borrow.
 pub fn show_menu(owner: HWND, st: &MenuState) -> Option<MenuCmd> {
-    fn add(menu: HMENU, id: usize, label: &str, extra: MENU_ITEM_FLAGS) {
-        let w = crate::util::wide_str(label);
-        unsafe {
-            let _ = AppendMenuW(menu, MF_STRING | extra, id, PCWSTR(w.as_ptr()));
-        }
-    }
-    fn sep(menu: HMENU) {
-        unsafe {
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        }
-    }
-    fn check(on: bool) -> MENU_ITEM_FLAGS {
-        if on {
-            MF_CHECKED
-        } else {
-            MENU_ITEM_FLAGS(0)
-        }
-    }
-    fn gray(on: bool) -> MENU_ITEM_FLAGS {
-        if on {
-            MENU_ITEM_FLAGS(0)
-        } else {
-            MF_GRAYED
-        }
-    }
-
     unsafe {
         let menu = match CreatePopupMenu() {
             Ok(m) => m,
             Err(_) => return None,
         };
-        add(menu, MENU_NEW, "New group...", MENU_ITEM_FLAGS(0));
-        add(menu, MENU_EDIT, "Edit...", MENU_ITEM_FLAGS(0));
-        sep(menu);
-        add(menu, MENU_UP, "Move up", gray(st.can_up));
-        add(menu, MENU_DOWN, "Move down", gray(st.can_down));
-        sep(menu);
-        add(
+        menu_item(menu, MENU_NEW, "New group...", MENU_ITEM_FLAGS(0));
+        menu_item(menu, MENU_EDIT, "Edit...", MENU_ITEM_FLAGS(0));
+        menu_separator(menu);
+        menu_item(menu, MENU_UP, "Move up", menu_gray(st.can_up));
+        menu_item(menu, MENU_DOWN, "Move down", menu_gray(st.can_down));
+        menu_separator(menu);
+        menu_item(
             menu,
             MENU_DOCK_RIGHT,
             "Dock right",
-            check(!st.anchored && st.edge == Edge::Right),
+            menu_check(!st.anchored && st.edge == Edge::Right),
         );
-        add(
+        menu_item(
             menu,
             MENU_DOCK_LEFT,
             "Dock left",
-            check(!st.anchored && st.edge == Edge::Left),
+            menu_check(!st.anchored && st.edge == Edge::Left),
         );
-        add(
+        menu_item(
             menu,
             MENU_DOCK_TOP,
             "Dock top",
-            check(!st.anchored && st.edge == Edge::Top),
+            menu_check(!st.anchored && st.edge == Edge::Top),
         );
-        add(
+        menu_item(
             menu,
             MENU_DOCK_BOTTOM,
             "Dock bottom",
-            check(!st.anchored && st.edge == Edge::Bottom),
+            menu_check(!st.anchored && st.edge == Edge::Bottom),
         );
-        sep(menu);
-        add(menu, MENU_DELETE, "Delete group...", MENU_ITEM_FLAGS(0));
+        menu_separator(menu);
+        menu_item(menu, MENU_DELETE, "Delete group...", MENU_ITEM_FLAGS(0));
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -1159,6 +1189,71 @@ pub fn show_menu(owner: HWND, st: &MenuState) -> Option<MenuCmd> {
             MENU_DOCK_TOP => Some(MenuCmd::Dock(Edge::Top)),
             MENU_DOCK_BOTTOM => Some(MenuCmd::Dock(Edge::Bottom)),
             MENU_DELETE => Some(MenuCmd::Delete),
+            _ => None,
+        }
+    }
+}
+
+/// "Run as administrator" only makes sense for things the shell can start.
+fn can_run_as(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(ext.as_str(), "exe" | "com" | "bat" | "cmd" | "msi" | "lnk")
+}
+
+/// Menu for one item in a panel. Folders skip the Open-with and elevation
+/// entries, like Explorer does. Must be called without a borrow.
+pub fn show_item_menu(owner: HWND, path: &Path, is_dir: bool) -> Option<ItemCmd> {
+    unsafe {
+        let menu = match CreatePopupMenu() {
+            Ok(m) => m,
+            Err(_) => return None,
+        };
+        menu_item(menu, ITEM_OPEN, "Open", MENU_ITEM_FLAGS(0));
+        if !is_dir {
+            menu_item(
+                menu,
+                ITEM_RUNAS,
+                "Run as administrator",
+                menu_gray(can_run_as(path)),
+            );
+            menu_item(menu, ITEM_OPENWITH, "Open with...", MENU_ITEM_FLAGS(0));
+        }
+        menu_separator(menu);
+        menu_item(menu, ITEM_REVEAL, "Show in Explorer", MENU_ITEM_FLAGS(0));
+        menu_item(menu, ITEM_PROPS, "Properties", MENU_ITEM_FLAGS(0));
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let prev = GetForegroundWindow();
+        let _ = SetForegroundWindow(owner);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN,
+            pt.x,
+            pt.y,
+            0,
+            owner,
+            None,
+        )
+        .0;
+        // The classic popup-menu dance: without this the menu can stick around.
+        let _ = PostMessageW(owner, 0, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        // Give focus back to the desktop, otherwise panel hover stops working.
+        if !prev.is_invalid() && prev != owner {
+            let _ = SetForegroundWindow(prev);
+        }
+
+        match cmd as usize {
+            ITEM_OPEN => Some(ItemCmd::Open),
+            ITEM_RUNAS => Some(ItemCmd::RunAs),
+            ITEM_OPENWITH => Some(ItemCmd::OpenWith),
+            ITEM_REVEAL => Some(ItemCmd::Reveal),
+            ITEM_PROPS => Some(ItemCmd::Properties),
             _ => None,
         }
     }

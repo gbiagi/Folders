@@ -1,10 +1,10 @@
 //! Small GDI drawing helpers. Everything is cached or created per paint; there
 //! is no render loop, we only draw when Windows asks.
 
-use windows::Win32::Foundation::{COLORREF, RECT};
+use windows::Win32::Foundation::{COLORREF, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, RoundRect, SelectObject,
-    SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, Polygon, RoundRect,
+    SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
     DRAW_TEXT_FORMAT, DT_NOPREFIX, DT_TOP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL, HICON};
@@ -34,6 +34,17 @@ pub fn round_fill(hdc: HDC, rc: &RECT, radius: i32, c: COLORREF) {
             radius * 2,
             radius * 2,
         );
+        SelectObject(hdc, old);
+        let _ = DeleteObject(HGDIOBJ(b.0));
+    }
+}
+
+/// Filled polygon; the outline closes itself back to the first point.
+pub fn polygon(hdc: HDC, points: &[POINT], c: COLORREF) {
+    unsafe {
+        let b = CreateSolidBrush(c);
+        let old = SelectObject(hdc, HGDIOBJ(b.0));
+        let _ = Polygon(hdc, points);
         SelectObject(hdc, old);
         let _ = DeleteObject(HGDIOBJ(b.0));
     }

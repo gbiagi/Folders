@@ -13,14 +13,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetClientRect, GetCursorPos, GetWindowLongPtrW, LoadCursorW,
     SetCursor, SetLayeredWindowAttributes, SetWindowLongPtrW, GWLP_USERDATA, HMENU, HTCLIENT,
-    IDC_SIZEWE, LWA_ALPHA, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    IDC_HAND, IDC_SIZEWE, LWA_ALPHA, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::app::{self, App};
 use crate::config::{CELL_H, CELL_W, PANEL_GRIP, PANEL_HEADER, PANEL_PAD};
 use crate::render::{self, text_in, with_font};
+use crate::{prompt, shell};
 
 pub fn create(app: &mut App, idx: usize) -> Option<HWND> {
     let h = unsafe {
@@ -83,15 +84,24 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     }
                     let grip = a.grip_at(i, pt.x, pt.y);
                     let hot = if grip { Some(i) } else { None };
-                    let hit = if grip {
+                    let mut c = pt;
+                    let _ = ScreenToClient(hwnd, &mut c);
+                    let folder = if grip || !over_folder(hwnd, c) {
                         None
                     } else {
-                        let mut c = pt;
-                        let _ = ScreenToClient(hwnd, &mut c);
+                        Some(i)
+                    };
+                    let hit = if grip || folder.is_some() {
+                        None
+                    } else {
                         a.item_at(i, c.x, c.y).map(|n| (i, n))
                     };
                     if a.grip_hot != hot {
                         a.grip_hot = hot;
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    if a.folder_hot != folder {
+                        a.folder_hot = folder;
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                     if a.hover != hit {
@@ -108,6 +118,7 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 if let Some(i) = index(hwnd) {
                     a.hover = None;
                     a.grip_hot = None;
+                    a.folder_hot = None;
                     let _ = InvalidateRect(hwnd, None, false);
                     if a.resize.is_none() {
                         a.arm_hide(i);
@@ -118,6 +129,7 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_LBUTTONUP => {
             let resizing = app::try_with(|a| a.resize.is_some()).unwrap_or(false);
+            let mut folder: Option<usize> = None;
             let _ = app::try_with(|a| {
                 if resizing {
                     a.resize_end();
@@ -127,6 +139,10 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
                     let _ = ScreenToClient(hwnd, &mut pt);
+                    if over_folder(hwnd, pt) {
+                        folder = Some(i);
+                        return;
+                    }
                     if let Some(n) = a.item_at(i, pt.x, pt.y) {
                         a.launch(i, n);
                     }
@@ -134,6 +150,48 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             });
             if resizing {
                 let _ = ReleaseCapture();
+            }
+            if let Some(i) = folder {
+                open_folder(i);
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let mut target: Option<(usize, std::path::PathBuf, bool)> = None;
+            let _ = app::try_with(|a| {
+                if let Some(i) = index(hwnd) {
+                    // Keep the panel alive while the menu is open: the cursor is
+                    // on the popup, outside the panel, so the hide timer would
+                    // otherwise close it underneath the menu.
+                    a.cancel_hide(i);
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let _ = ScreenToClient(hwnd, &mut pt);
+                    if let Some(n) = a.item_at(i, pt.x, pt.y) {
+                        if let Some(it) = a.groups[i].items.get(n) {
+                            target = Some((i, it.path.clone(), it.is_dir));
+                        }
+                    }
+                }
+            });
+            if let Some((i, path, is_dir)) = target {
+                let _ = app::try_with(|a| a.menu_open = true);
+                let cmd = app::show_item_menu(hwnd, &path, is_dir);
+                let _ = app::try_with(|a| a.menu_open = false);
+                match cmd {
+                    Some(cmd) => {
+                        let _ = app::try_with(|a| a.hide(i));
+                        if let Err(e) = run_item(cmd, &path) {
+                            crate::log!("{e}");
+                            prompt::alert("Could not run this item", &e);
+                        }
+                    }
+                    // Dismissed: the popup owned the cursor, so the panel's own
+                    // leave tracking may have missed it. Let the timer decide.
+                    None => {
+                        let _ = app::try_with(|a| a.arm_hide(i));
+                    }
+                }
             }
             LRESULT(0)
         }
@@ -143,18 +201,26 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             LRESULT(0)
         }
         WM_SETCURSOR if (lp.0 as u32 & 0xFFFF) as u32 == HTCLIENT => {
-            let grip = app::try_with(|a| match index(hwnd) {
-                Some(_) if a.resize.is_some() => true,
+            let (grip, hand) = app::try_with(|a| match index(hwnd) {
+                Some(_) if a.resize.is_some() => (true, false),
                 Some(i) => {
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
-                    a.grip_at(i, pt.x, pt.y)
+                    let grip = a.grip_at(i, pt.x, pt.y);
+                    let _ = ScreenToClient(hwnd, &mut pt);
+                    (grip, !grip && over_folder(hwnd, pt))
                 }
-                None => false,
+                None => (false, false),
             })
-            .unwrap_or(false);
+            .unwrap_or((false, false));
             if grip {
                 if let Ok(c) = LoadCursorW(None, IDC_SIZEWE) {
+                    let _ = SetCursor(c);
+                }
+                return LRESULT(1);
+            }
+            if hand {
+                if let Ok(c) = LoadCursorW(None, IDC_HAND) {
                     let _ = SetCursor(c);
                 }
                 return LRESULT(1);
@@ -194,6 +260,46 @@ fn track_leave(hwnd: HWND) {
     }
 }
 
+/// The "open group folder" button, at the end of the panel's title line.
+fn folder_rect(rc: &RECT) -> RECT {
+    let size = 24;
+    RECT {
+        left: rc.right - PANEL_PAD - size,
+        top: rc.top + 12,
+        right: rc.right - PANEL_PAD,
+        bottom: rc.top + 12 + size,
+    }
+}
+
+fn over_folder(hwnd: HWND, client: POINT) -> bool {
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut rc);
+    }
+    app::point_in(folder_rect(&rc), client)
+}
+
+fn open_folder(idx: usize) {
+    let dir = app::try_with(|a| a.groups.get(idx).map(|g| g.dir.clone())).flatten();
+    if let Some(dir) = dir {
+        if !shell::launch(&dir) {
+            crate::log!("could not open {}", dir.display());
+        }
+        let _ = app::try_with(|a| a.hide(idx));
+    }
+}
+
+fn run_item(cmd: app::ItemCmd, path: &std::path::Path) -> Result<(), String> {
+    use app::ItemCmd;
+    match cmd {
+        ItemCmd::Open => shell::open(path),
+        ItemCmd::RunAs => shell::run_as_admin(path),
+        ItemCmd::OpenWith => shell::open_with(path),
+        ItemCmd::Reveal => shell::reveal(path),
+        ItemCmd::Properties => shell::properties(path),
+    }
+}
+
 fn paint(app: &App, hwnd: HWND) {
     let idx = match index(hwnd) {
         Some(i) => i,
@@ -222,7 +328,7 @@ fn paint(app: &App, hwnd: HWND) {
         let mut title = RECT {
             left: rc.left + PANEL_PAD + 4,
             top: rc.top + 10,
-            right: rc.right - PANEL_PAD,
+            right: rc.right - PANEL_PAD - 30,
             bottom: rc.top + 40,
         };
         let f = render::font(23, 600, "Segoe UI", 0);
@@ -235,6 +341,7 @@ fn paint(app: &App, hwnd: HWND) {
                 DT_SINGLELINE | DT_END_ELLIPSIS,
             );
         });
+        paint_folder_button(app, hdc, &rc, idx);
 
         let mut sub = RECT {
             left: rc.left + PANEL_PAD + 4,
@@ -335,6 +442,94 @@ fn paint(app: &App, hwnd: HWND) {
 
         let _ = EndPaint(hwnd, &ps);
     }
+}
+
+/// A folder with a small arrow leaving it: "open this group's folder".
+fn paint_folder_button(app: &App, hdc: HDC, rc: &RECT, idx: usize) {
+    let b = folder_rect(rc);
+    let hot = app.folder_hot == Some(idx);
+    if hot {
+        render::round_fill(hdc, &b, 6, render::rgb(44, 44, 52));
+    }
+    let x = b.left + 4;
+    let y = b.top + 4;
+    let back = if hot {
+        render::rgb(196, 190, 255)
+    } else {
+        render::rgb(150, 150, 168)
+    };
+    let paper = if hot {
+        render::rgb(240, 240, 248)
+    } else {
+        render::rgb(206, 206, 216)
+    };
+    let arrow = if hot {
+        render::rgb(178, 166, 255)
+    } else {
+        render::rgb(146, 132, 255)
+    };
+
+    // Folder: tab on the back, then the body over it.
+    render::fill(
+        hdc,
+        &RECT {
+            left: x,
+            top: y + 1,
+            right: x + 7,
+            bottom: y + 6,
+        },
+        back,
+    );
+    render::round_fill(
+        hdc,
+        &RECT {
+            left: x,
+            top: y + 4,
+            right: x + 15,
+            bottom: y + 14,
+        },
+        2,
+        paper,
+    );
+
+    // Arrow: a 2 px stem with a triangular head, pointing out of the folder.
+    render::polygon(
+        hdc,
+        &[
+            POINT {
+                x: x + 5,
+                y: y + 12,
+            },
+            POINT {
+                x: x + 7,
+                y: y + 14,
+            },
+            POINT {
+                x: x + 13,
+                y: y + 8,
+            },
+            POINT {
+                x: x + 11,
+                y: y + 6,
+            },
+        ],
+        arrow,
+    );
+    render::polygon(
+        hdc,
+        &[
+            POINT { x: x + 9, y: y + 5 },
+            POINT {
+                x: x + 15,
+                y: y + 5,
+            },
+            POINT {
+                x: x + 15,
+                y: y + 11,
+            },
+        ],
+        arrow,
+    );
 }
 
 /// Hint for the drag handles: a short bar on each edge that can move.

@@ -6,14 +6,16 @@ the group's panel only appears while you are using it.
 
 ![Tabs on the desktop: rounded, pill-shaped and docked](docs/groups-desktop.jpg)
 
-Status: **phase 7** — groups, tabs, panels, icons and launching work; every tab can
+Status: **phase 8** — groups, tabs, panels, icons and launching work; every tab can
 be edited (name, colour, opacity, shape, font, size, weight, label position),
 reordered and dragged anywhere on screen, a panel's grid can be widened or
 narrowed by hand, a group can be deleted after a confirmation (its folder goes to
-the Recycle Bin), desktop icons can be dropped onto a tab, and a tray icon
-carries the global actions and the autostart switch. Dragging icons *between*
-groups and the shell context menu are still ahead. It ships as a single portable
-exe for now — see [Packaging](#packaging).
+the Recycle Bin), right-clicking an icon gives a small file menu, the open panel
+has a button that opens its folder in Explorer, desktop icons can be dropped onto
+a tab, and a tray icon carries the global actions and the autostart switch.
+Dragging icons *between* groups, and the full shell extension menu with
+third-party entries, remain out of scope for now. It ships as a single portable
+exe — see [Packaging](#packaging).
 
 ## How it works
 
@@ -52,6 +54,16 @@ exe for now — see [Packaging](#packaging).
   only changes over those few pixels.
 - Clicking an icon launches it with `ShellExecuteEx` (`.lnk` files, `.url`,
   `.exe`, folders, documents).
+- **Right-clicking an icon opens a small item menu:** *Open*, *Run as
+  administrator* (for `.exe`, `.com`, `.bat`, `.cmd`, `.msi` and shortcuts),
+  *Open with...*, *Show in Explorer* and *Properties*. The panel stays open
+  while the menu is up and closes once an entry runs. This is an app-owned menu,
+  not the full shell extension menu: entries added by installed programs
+  (7-Zip, Git, antivirus...) are not listed.
+- **The open panel has a folder button** at the end of its title line: a folder
+  with a small arrow. One click opens the group's folder in Explorer, so moving
+  files around or copying paths does not need a second trip through the desktop.
+  The cursor turns into a hand over it.
 - **Deleting a group asks first.** Right-click a tab and choose *Delete group...*:
   the confirmation names the group, counts what is inside and shows the exact
   path. *Delete* sends the folder and everything in it to the Windows **Recycle
@@ -96,6 +108,8 @@ instance runs; a second one exits immediately.
 | Move away | Panel hides after ~300 ms |
 | Click a tab | Toggles the panel |
 | Click an icon | Launches it |
+| Right-click an icon | Item menu: Open, Run as administrator, Open with..., Show in Explorer, Properties |
+| Click the folder button in an open panel | Opens the group's folder in Explorer |
 | Drag a panel's outer edge | Widens or narrows the icon grid (1–12 columns) |
 | Drag a desktop icon onto a tab | Moves the file into that group |
 | Drag a tab | Moves the group to a free position; the left/right edge makes it vertical |
@@ -118,6 +132,19 @@ instance runs; a second one exits immediately.
 | Delete group... | Asks for confirmation, then sends the group's folder to the Recycle Bin |
 
 ![Tab menu over the Work panel](docs/groups-menu.png)
+
+**Icon menu** (right-click an icon in an open panel):
+
+| Item | Result |
+|---|---|
+| Open | Launches the item with its default program |
+| Run as administrator | UAC prompt, then starts it elevated; greyed out for things the shell cannot start |
+| Open with... | Windows' own "Open with" chooser |
+| Show in Explorer | Opens the containing folder with the item selected |
+| Properties | The item's standard properties sheet |
+
+Folders get only *Open*, *Show in Explorer* and *Properties*, as in Explorer's
+menu for a directory.
 
 **Edit window** — the name is validated like the new-group prompt (and re-opens
 with the reason if it is rejected), the slider sets the opacity of the collapsed
@@ -277,10 +304,12 @@ The single timer is a 2 s watchdog that checks whether the desktop host moved.
   the price of not being a topmost overlay.
 - Layout uses the primary monitor work area; a tab dragged to another monitor
   snaps back to the primary. Per-monitor anchors are on the roadmap.
-- No shell context menu on the icons yet; drag and drop is only
-  desktop → tab (moving icons between groups or out of a group is not supported).
-  Files on another drive are copied and then deleted, so a large folder takes as
-  long as the copy.
+- The icon menu is app-owned, not the shell's: it offers Open / Run as
+  administrator / Open with / Show in Explorer / Properties but not entries
+  installed by other programs (7-Zip, Git, antivirus...). Drag and drop is only
+  desktop → tab; icons cannot be moved between groups or out of a group. Files
+  on another drive are copied and then deleted, so a large folder takes as long
+  as the copy.
 - Windows files new tray icons in the overflow area; drag it onto the taskbar if
   you want it visible all the time.
 - The editor offers four font families; any other installed family is only
@@ -304,7 +333,7 @@ The single timer is a 2 s watchdog that checks whether the desktop host moved.
 | ✅ 5 | Desktop icon → tab drag and drop (OLE drop target), collision-safe moves |
 | ✅ 6 | Resizable panel grid: drag a panel's outer edge, per-group `cols` |
 | ✅ 7 | Delete a group: confirmation dialog, folder to the Recycle Bin, tabs rebuilt |
-| 8 | Drag icons between groups and out of a group; shell context menu |
+| ✅ 8 | Item menu (open, run as administrator, open with, reveal, properties) and the panel's folder button |
 | 9 | Optional "hide desktop icons" mode with a guaranteed restore |
 | 10 | Per-monitor work areas; Direct2D icons and DPI-crisp rendering |
 | 11 | Installer (Inno Setup or MSI) with a designed icon and code signing |
@@ -385,6 +414,18 @@ The single timer is a 2 s watchdog that checks whether the desktop host moved.
   target stores one too, so deleting a group destroys and recreates all remaining
   tabs (`App::rebuild`) instead of renumbering anything. `respawn` reuses it after
   an Explorer restart.
+- The item menu is deliberately **not** `IContextMenu`: it is four
+  `ShellExecuteEx` calls (default verb, `runas`, `properties` with
+  `SEE_MASK_INVOKEIDLIST`), `SHOpenWithDialog` for "Open with" and
+  `explorer.exe /select,` for "Show in Explorer". No COM and no third-party
+  extensions, at the cost of not showing 7-Zip/Git entries. A cancelled UAC
+  prompt (`ERROR_CANCELLED`) is treated as success, not an error. The menu runs
+  outside the `App` borrow, like the tab menu, and the panel is hidden only after
+  an entry has been chosen.
+- The header's folder button reuses the resize grip's pattern: `App::folder_hot`
+  is set from the panel's `WM_MOUSEMOVE`, cleared when the panel hides, and
+  `WM_SETCURSOR` returns `IDC_HAND` over it. The folder-with-arrow glyph is drawn
+  per paint with `Polygon`, so there is no bitmap or resource to keep in sync.
 
 ## License
 
