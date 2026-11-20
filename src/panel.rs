@@ -444,92 +444,84 @@ fn paint(app: &App, hwnd: HWND) {
     }
 }
 
-/// A folder with a small arrow leaving it: "open this group's folder".
+/// An open folder, traced from the 24 px SVG at
+/// `svgrepo.com/show/499604/folder-open.svg`: outer silhouette, the opening
+/// behind the flap, and the flap itself.
+const OPEN_FOLDER_OUTER: [(f32, f32); 14] = [
+    (2.0, 6.0),
+    (5.0, 3.0),
+    (7.75, 3.0),
+    (10.62, 4.21),
+    (11.72, 5.34),
+    (12.44, 5.65),
+    (16.44, 5.65),
+    (20.43, 9.36),
+    (21.98, 12.93),
+    (20.15, 17.49),
+    (16.44, 20.0),
+    (6.0, 20.0),
+    (3.15, 18.81),
+    (2.0, 16.0),
+];
+
+const OPEN_FOLDER_HOLE: [(f32, f32); 12] = [
+    (18.38, 9.18),
+    (16.44, 7.65),
+    (12.44, 7.65),
+    (10.29, 6.74),
+    (9.18, 5.6),
+    (8.29, 5.22),
+    (7.75, 5.0),
+    (5.0, 5.0),
+    (4.0, 6.0),
+    (4.0, 14.45),
+    (5.04, 11.25),
+    (7.89, 9.18),
+];
+
+const OPEN_FOLDER_FLAP: [(f32, f32); 8] = [
+    (5.03, 17.75),
+    (6.94, 11.87),
+    (7.89, 11.18),
+    (19.44, 11.18),
+    (20.12, 12.18),
+    (18.3, 16.74),
+    (16.44, 18.0),
+    (6.0, 18.0),
+];
+
+/// The header's "open group folder" button. The glyph is three filled
+/// polygons in the icon's own 24 px design space, so it is drawn in code and
+/// needs no bitmap or resource.
 fn paint_folder_button(app: &App, hdc: HDC, rc: &RECT, idx: usize) {
     let b = folder_rect(rc);
     let hot = app.folder_hot == Some(idx);
-    if hot {
-        render::round_fill(hdc, &b, 6, render::rgb(44, 44, 52));
-    }
-    let x = b.left + 4;
-    let y = b.top + 4;
-    let back = if hot {
-        render::rgb(196, 190, 255)
+    let bg = if hot {
+        render::rgb(44, 44, 52)
     } else {
-        render::rgb(150, 150, 168)
+        render::rgb(24, 24, 27)
     };
-    let paper = if hot {
+    if hot {
+        render::round_fill(hdc, &b, 6, bg);
+    }
+    let ink = if hot {
         render::rgb(240, 240, 248)
     } else {
         render::rgb(206, 206, 216)
     };
-    let arrow = if hot {
-        render::rgb(178, 166, 255)
-    } else {
-        render::rgb(146, 132, 255)
-    };
+    // 24 px design space scaled to 18 px, inset 4 px in the 24 px button.
+    let (x, y) = (b.left + 4, b.top + 4);
+    render::polygon(hdc, &glyph(&OPEN_FOLDER_OUTER, x, y), ink);
+    render::polygon(hdc, &glyph(&OPEN_FOLDER_HOLE, x, y), bg);
+    render::polygon(hdc, &glyph(&OPEN_FOLDER_FLAP, x, y), ink);
+}
 
-    // Folder: tab on the back, then the body over it.
-    render::fill(
-        hdc,
-        &RECT {
-            left: x,
-            top: y + 1,
-            right: x + 7,
-            bottom: y + 6,
-        },
-        back,
-    );
-    render::round_fill(
-        hdc,
-        &RECT {
-            left: x,
-            top: y + 4,
-            right: x + 15,
-            bottom: y + 14,
-        },
-        2,
-        paper,
-    );
-
-    // Arrow: a 2 px stem with a triangular head, pointing out of the folder.
-    render::polygon(
-        hdc,
-        &[
-            POINT {
-                x: x + 5,
-                y: y + 12,
-            },
-            POINT {
-                x: x + 7,
-                y: y + 14,
-            },
-            POINT {
-                x: x + 13,
-                y: y + 8,
-            },
-            POINT {
-                x: x + 11,
-                y: y + 6,
-            },
-        ],
-        arrow,
-    );
-    render::polygon(
-        hdc,
-        &[
-            POINT { x: x + 9, y: y + 5 },
-            POINT {
-                x: x + 15,
-                y: y + 5,
-            },
-            POINT {
-                x: x + 15,
-                y: y + 11,
-            },
-        ],
-        arrow,
-    );
+/// Map a glyph's outline from its design space to device pixels.
+fn glyph<const N: usize>(src: &[(f32, f32); N], x: i32, y: i32) -> [POINT; N] {
+    std::array::from_fn(|i| POINT {
+        x: x + (src[i].0 * 0.75).round() as i32,
+        y: y + (src[i].1 * 0.75).round() as i32,
+    })
 }
 
 /// Hint for the drag handles: a short bar on each edge that can move.

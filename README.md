@@ -60,10 +60,10 @@ exe — see [Packaging](#packaging).
   while the menu is up and closes once an entry runs. This is an app-owned menu,
   not the full shell extension menu: entries added by installed programs
   (7-Zip, Git, antivirus...) are not listed.
-- **The open panel has a folder button** at the end of its title line: a folder
-  with a small arrow. One click opens the group's folder in Explorer, so moving
-  files around or copying paths does not need a second trip through the desktop.
-  The cursor turns into a hand over it.
+- **The open panel has a folder button** at the end of its title line: an open
+  folder. One click opens the group's folder in Explorer, so moving files around
+  or copying paths does not need a second trip through the desktop. The cursor
+  turns into a hand over it.
 - **Deleting a group asks first.** Right-click a tab and choose *Delete group...*:
   the confirmation names the group, counts what is inside and shows the exact
   path. *Delete* sends the folder and everything in it to the Windows **Recycle
@@ -424,8 +424,12 @@ The single timer is a 2 s watchdog that checks whether the desktop host moved.
   an entry has been chosen.
 - The header's folder button reuses the resize grip's pattern: `App::folder_hot`
   is set from the panel's `WM_MOUSEMOVE`, cleared when the panel hides, and
-  `WM_SETCURSOR` returns `IDC_HAND` over it. The folder-with-arrow glyph is drawn
-  per paint with `Polygon`, so there is no bitmap or resource to keep in sync.
+  `WM_SETCURSOR` returns `IDC_HAND` over it. The open-folder glyph is traced from
+  the SVG's 24 px outline as three filled polygons (silhouette, opening, front
+  flap) and drawn per paint with `Polygon`, so there is no bitmap or resource to
+  keep in sync. It is not loaded from the SVG at runtime: GDI has no path
+  fallback for the even-odd fill, and decoding an SVG would mean a new
+  dependency in a portable exe.
 
 ## License
 
