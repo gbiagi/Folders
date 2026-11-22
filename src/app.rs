@@ -27,6 +27,8 @@ pub struct Group {
     pub slot: usize,
     /// Free position; `None` means docked to `edge` at `slot`.
     pub anchor: Option<Anchor>,
+    /// Display the group lives on; `None` is the primary.
+    pub monitor: Option<String>,
     /// Opacity of the collapsed tab, in percent.
     pub opacity: u8,
     /// Explicit tab accent; `None` means the slot palette decides.
@@ -43,18 +45,25 @@ pub struct Group {
 }
 
 impl Group {
+    /// The display this group belongs to.
+    pub fn display(&self) -> config::Monitor {
+        config::monitor_named(self.monitor.as_deref())
+    }
+
     pub fn tab_rect(&self) -> RECT {
+        let wa = config::work_area_named(self.monitor.as_deref());
         match self.anchor {
-            Some(a) => config::anchored_rect(a),
-            None => config::tab_rect(self.edge, self.slot),
+            Some(a) => config::anchored_rect(wa, a),
+            None => config::tab_rect(wa, self.edge, self.slot),
         }
     }
 
     /// Docked tabs follow their edge; free tabs are horizontal unless they sit
     /// against the left or right screen edge.
     pub fn vertical(&self) -> bool {
+        let wa = config::work_area_named(self.monitor.as_deref());
         match self.anchor {
-            Some(a) => config::free_is_vertical(a),
+            Some(a) => config::free_is_vertical(wa, a),
             None => config::is_vertical(self.edge),
         }
     }
@@ -142,19 +151,21 @@ impl App {
         let mut groups = Vec::new();
         for g in &cfg.groups {
             let dir = cfg.root_path().join(&g.folder);
+            let wa = config::work_area_named(g.monitor.as_deref());
             groups.push(Group {
                 name: g.folder.clone(),
                 dir,
                 edge: g.edge.unwrap_or(Edge::Right),
                 slot: g.slot.unwrap_or(0),
                 anchor: g.anchor,
+                monitor: g.monitor.clone(),
                 opacity: g
                     .opacity
                     .unwrap_or(config::DEFAULT_OPACITY)
                     .clamp(config::MIN_OPACITY, config::MAX_OPACITY),
                 color: g.color.as_deref().and_then(config::parse_hex),
                 style: g.style.clone().normalized(),
-                cols: config::clamp_cols(g.cols.unwrap_or(config::DEFAULT_COLS)),
+                cols: config::clamp_cols(wa, g.cols.unwrap_or(config::DEFAULT_COLS)),
                 tab: HWND::default(),
                 panel: HWND::default(),
                 items: Vec::new(),
@@ -258,12 +269,13 @@ impl App {
     /// Standard rect for this group's panel at a given column count.
     fn panel_target(&self, idx: usize, cols: i32) -> RECT {
         let g = &self.groups[idx];
+        let wa = g.display().work;
         let tab = g.tab_rect();
-        let size = config::panel_size(g.items.len(), cols);
+        let size = config::panel_size(wa, g.items.len(), cols);
         if g.anchor.is_some() {
-            config::panel_rect_free(tab, size)
+            config::panel_rect_free(wa, tab, size)
         } else {
-            config::panel_rect(g.edge, tab, size)
+            config::panel_rect(wa, g.edge, tab, size)
         }
     }
 
@@ -327,6 +339,60 @@ impl App {
         for i in ids {
             self.hide(i);
         }
+    }
+
+    /// Re-read the displays and put everything back where it belongs. Called
+    /// when monitors or the taskbar change, without polling.
+    pub fn reflow(&mut self) {
+        config::refresh_monitors();
+        if self.settle_monitors() {
+            self.save();
+        }
+        for i in 0..self.groups.len() {
+            tab::reposition(self, i);
+        }
+        if let Some(i) = self.open {
+            self.place_panel(i);
+        }
+        crate::log!(
+            "layout reflowed for {} display(s)",
+            config::monitors().len()
+        );
+    }
+
+    /// Point groups whose display disappeared back at the primary and give
+    /// every docked group a unique slot on its own display. Returns whether the
+    /// layout had to change.
+    fn settle_monitors(&mut self) -> bool {
+        let attached = config::monitors();
+        let mut changed = false;
+        for g in self.groups.iter_mut() {
+            if let Some(name) = &g.monitor {
+                if !attached.iter().any(|m| &m.device == name) {
+                    crate::log!(
+                        "group {}: display {name} is gone, using the primary",
+                        g.name
+                    );
+                    g.monitor = None;
+                    changed = true;
+                }
+            }
+        }
+        let mut used: Vec<(Option<String>, Edge, usize)> = Vec::new();
+        for g in self.groups.iter_mut() {
+            if g.anchor.is_some() {
+                continue;
+            }
+            let key = (g.monitor.clone(), g.edge);
+            if used.contains(&(key.0.clone(), key.1, g.slot)) {
+                g.slot = (0..)
+                    .find(|s| !used.contains(&(key.0.clone(), key.1, *s)))
+                    .unwrap_or(0);
+                changed = true;
+            }
+            used.push((key.0, key.1, g.slot));
+        }
+        changed
     }
 
     /// Destroy and recreate every tab (and close the open panel). Window user
@@ -568,7 +634,8 @@ impl App {
             let _ = GetCursorPos(&mut pt);
         }
         let dist = (pt.x - origin).abs();
-        let cols = config::cols_for_width(if centered { dist * 2 } else { dist });
+        let wa = self.groups[idx].display().work;
+        let cols = config::cols_for_width(wa, if centered { dist * 2 } else { dist });
         if cols == self.groups[idx].cols {
             return;
         }
@@ -586,7 +653,7 @@ impl App {
             r.left = origin;
             r.right = origin + w;
         }
-        let r = config::clamp_rect(r);
+        let r = config::clamp_rect(wa, r);
         desktop::place(self.groups[idx].panel, r, 16);
         unsafe {
             let _ =
@@ -711,6 +778,7 @@ impl App {
                 edge: Some(g.edge),
                 slot: Some(g.slot),
                 anchor: g.anchor,
+                monitor: g.monitor.clone(),
                 opacity: (g.opacity != config::DEFAULT_OPACITY).then_some(g.opacity),
                 color: g.color.map(config::hex_of),
                 cols: (g.cols != config::DEFAULT_COLS).then_some(g.cols),
@@ -720,10 +788,11 @@ impl App {
         self.cfg.save();
     }
 
-    fn next_slot(&self, edge: Edge) -> usize {
+    /// Next free slot on this display and edge.
+    fn next_slot(&self, monitor: Option<&str>, edge: Edge) -> usize {
         self.groups
             .iter()
-            .filter(|g| g.edge == edge)
+            .filter(|g| g.monitor.as_deref() == monitor && g.edge == edge)
             .map(|g| g.slot)
             .max()
             .map(|m| m + 1)
@@ -743,13 +812,15 @@ impl App {
         }
 
         let edge = self.cfg.default_edge.unwrap_or(Edge::Right);
-        let slot = self.next_slot(edge);
+        // New groups join the primary display's stack, like a fresh config.
+        let slot = self.next_slot(None, edge);
         self.groups.push(Group {
             name: name.to_string(),
             dir,
             edge,
             slot,
             anchor: None,
+            monitor: None,
             opacity: config::DEFAULT_OPACITY,
             color: None,
             style: config::TabStyle::default(),
@@ -885,8 +956,9 @@ impl App {
             return;
         }
         let edge = self.groups[idx].edge;
+        let monitor = self.groups[idx].monitor.clone();
         let mut same: Vec<usize> = (0..self.groups.len())
-            .filter(|&i| self.groups[i].edge == edge)
+            .filter(|&i| self.groups[i].edge == edge && self.groups[i].monitor == monitor)
             .collect();
         same.sort_by_key(|&i| self.groups[i].slot);
         let pos = match same.iter().position(|&i| i == idx) {
@@ -910,15 +982,17 @@ impl App {
         crate::log!("group {} moved {delta:+}", self.groups[idx].name);
     }
 
-    /// Put a group back on an edge, clearing its free position.
+    /// Put a group back on an edge, clearing its free position. It stays on the
+    /// display it was on.
     pub fn dock(&mut self, idx: usize, edge: Edge) {
         if idx >= self.groups.len() {
             return;
         }
         self.hide(idx);
+        let monitor = self.groups[idx].monitor.clone();
         self.groups[idx].edge = edge;
         self.groups[idx].anchor = None;
-        self.groups[idx].slot = self.next_slot(edge);
+        self.groups[idx].slot = self.next_slot(monitor.as_deref(), edge);
         tab::reposition(self, idx);
         unsafe {
             let _ =
@@ -928,12 +1002,14 @@ impl App {
         crate::log!("group {} docked to {edge:?}", self.groups[idx].name);
     }
 
-    /// Move a group to a free position (work-area offset).
-    pub fn place_free(&mut self, idx: usize, anchor: Anchor) {
+    /// Move a group to a free position: work-area offset plus the display the
+    /// offset is measured from.
+    pub fn place_free(&mut self, idx: usize, anchor: Anchor, monitor: Option<String>) {
         if idx >= self.groups.len() {
             return;
         }
         self.groups[idx].anchor = Some(anchor);
+        self.groups[idx].monitor = monitor;
         unsafe {
             let _ =
                 windows::Win32::Graphics::Gdi::InvalidateRect(self.groups[idx].tab, None, false);
@@ -1005,15 +1081,21 @@ impl App {
             return false;
         }
         let r = window_rect(self.groups[d.idx].tab);
-        let a = config::drop_anchor(r);
+        let mon = config::monitor_for_rect(r);
+        let a = config::drop_anchor(mon.work, r);
         let name = self.groups[d.idx].name.clone();
-        let vertical = config::free_is_vertical(a);
-        self.place_free(d.idx, a);
+        let vertical = config::free_is_vertical(mon.work, a);
+        self.place_free(d.idx, a, config::monitor_choice(&mon));
         crate::log!(
-            "group {name} free at {},{}{}",
+            "group {name} free at {},{}{} on {}",
             a.x,
             a.y,
-            if vertical { " (vertical)" } else { "" }
+            if vertical { " (vertical)" } else { "" },
+            if mon.primary {
+                "primary"
+            } else {
+                mon.device.as_str()
+            }
         );
         true
     }
@@ -1029,8 +1111,9 @@ impl App {
     pub fn menu_state(&self, idx: usize) -> Option<MenuState> {
         let g = self.groups.get(idx)?;
         let edge = g.edge;
+        let monitor = g.monitor.clone();
         let mut same: Vec<usize> = (0..self.groups.len())
-            .filter(|&i| self.groups[i].edge == edge)
+            .filter(|&i| self.groups[i].edge == edge && self.groups[i].monitor == monitor)
             .collect();
         same.sort_by_key(|&i| self.groups[i].slot);
         let pos = same.iter().position(|&i| i == idx).unwrap_or(0);

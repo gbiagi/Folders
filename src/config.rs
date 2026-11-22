@@ -9,10 +9,10 @@
 //!   "autostart": false,
 //!   "groups": [
 //!     { "folder": "Work",  "edge": "right", "slot": 0, "anchor": null,
-//!       "opacity": 75, "color": null },
+//!       "monitor": null, "opacity": 75, "color": null },
 //!     { "folder": "Games", "edge": "right", "slot": 1,
-//!       "anchor": { "x": 1200, "y": 300 }, "opacity": 60, "color": "#E8B23D",
-//!       "cols": 8,
+//!       "anchor": { "x": 1200, "y": 300 }, "monitor": "\\\\.\\DISPLAY2",
+//!       "opacity": 60, "color": "#E8B23D", "cols": 8,
 //!       "style": { "shape": "pill", "font": "Arial", "size": 14,
 //!                  "bold": false, "align": "start" } }
 //!   ]
@@ -22,6 +22,10 @@
 //! Every subfolder of `root` becomes a group automatically; the file only
 //! stores where each one lives. Docked groups stack along an edge by `slot`;
 //! a group with an `anchor` is free-floating at that work-area offset.
+//!
+//! `monitor` names the display a group lives on (`None` is the primary), so
+//! each screen keeps its own dock stacks and free positions. The work area is
+//! that display's usable rectangle: taskbars and appbars are already removed.
 //!
 //! `cols` is how many icons the open panel shows per row. Dragging the panel's
 //! outer edge rewrites it, so the grid keeps the width the user chose.
@@ -35,11 +39,17 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{COLORREF, RECT};
+use windows::Win32::Foundation::{BOOL, COLORREF, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SystemParametersInfoW, MONITORINFOF_PRIMARY, SPI_GETWORKAREA,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
 use crate::util;
@@ -141,6 +151,10 @@ pub struct GroupCfg {
     /// `null` = docked to `edge` at `slot`; set = free position.
     #[serde(default)]
     pub anchor: Option<Anchor>,
+    /// Display this group lives on (`\\.\DISPLAY2`). Missing = primary, so a
+    /// single-screen config never names a device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<String>,
     /// Opacity of the collapsed tab, 30..100 percent. `null` = default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opacity: Option<u8>,
@@ -263,6 +277,9 @@ impl Config {
         }
 
         let _ = fs::create_dir_all(&cfg.root);
+        // Layout is monitor-relative, so the display list has to be current
+        // before edge/slot normalisation and before the first tab is placed.
+        refresh_monitors();
         cfg.sync();
         cfg.save();
         cfg
@@ -310,6 +327,7 @@ impl Config {
                 edge: Some(edge),
                 slot: Some(slot),
                 anchor: None,
+                monitor: None,
                 opacity: None,
                 color: None,
                 cols: None,
@@ -317,18 +335,28 @@ impl Config {
             });
         }
 
-        // Normalise missing edge/slot values.
+        // A display that is gone takes its groups back to the primary, and
+        // every slot has to be unique per display and edge.
+        let attached = monitors();
         let default = self.default_edge.unwrap_or(Edge::Right);
-        let mut used: Vec<(Edge, usize)> = Vec::new();
+        let mut used: Vec<(Option<String>, Edge, usize)> = Vec::new();
         for g in self.groups.iter_mut() {
+            if let Some(name) = &g.monitor {
+                if !attached.iter().any(|m| &m.device == name) {
+                    g.monitor = None;
+                }
+            }
             let e = g.edge.unwrap_or(default);
             g.edge = Some(e);
+            let key = (g.monitor.clone(), e);
             let slot = match g.slot {
-                Some(s) if !used.contains(&(e, s)) => s,
-                _ => (0..).find(|s| !used.contains(&(e, *s))).unwrap_or(0),
+                Some(s) if !used.contains(&(key.0.clone(), e, s)) => s,
+                _ => (0..)
+                    .find(|s| !used.contains(&(key.0.clone(), e, *s)))
+                    .unwrap_or(0),
             };
             g.slot = Some(slot);
-            used.push((e, slot));
+            used.push((key.0, e, slot));
         }
         self.groups
             .sort_by_key(|g| (g.edge.unwrap_or(default) as u8, g.slot.unwrap_or(0)));
@@ -337,6 +365,7 @@ impl Config {
     fn next_slot(&self, edge: Edge) -> usize {
         self.groups
             .iter()
+            .filter(|g| g.monitor.is_none())
             .filter(|g| g.edge.unwrap_or(self.default_edge.unwrap_or(Edge::Right)) == edge)
             .filter_map(|g| g.slot)
             .max()
@@ -345,7 +374,79 @@ impl Config {
     }
 }
 
-pub fn work_area() -> RECT {
+/// One display, as far as layout is concerned: where its usable area is (the
+/// screen minus taskbar and other appbars) and how dense it is.
+#[derive(Clone, Debug)]
+pub struct Monitor {
+    /// Device name (`\\.\DISPLAY2`), stable across reboots.
+    pub device: String,
+    pub work: RECT,
+    pub dpi: u32,
+    pub primary: bool,
+}
+
+/// Enumerated on demand and cached: layout asks for a work area on every show,
+/// hover and drop step, but the display set only changes on `WM_DISPLAYCHANGE`.
+static MONITORS: OnceLock<Mutex<Vec<Monitor>>> = OnceLock::new();
+
+fn cache() -> std::sync::MutexGuard<'static, Vec<Monitor>> {
+    MONITORS
+        .get_or_init(|| Mutex::new(enumerate_monitors()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Re-read the displays: at startup and on `WM_DISPLAYCHANGE`.
+pub fn refresh_monitors() {
+    *cache() = enumerate_monitors();
+}
+
+fn enumerate_monitors() -> Vec<Monitor> {
+    unsafe extern "system" fn each(hmon: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        // SAFETY: `data` is the vector owned by `enumerate_monitors`, which
+        // outlives the enumeration.
+        let list = unsafe { &mut *(data.0 as *mut Vec<Monitor>) };
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if !unsafe { GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut MONITORINFO) }.as_bool() {
+            return BOOL(1);
+        }
+        let len = info
+            .szDevice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(info.szDevice.len());
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let _ = unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) };
+        list.push(Monitor {
+            device: String::from_utf16_lossy(&info.szDevice[..len]),
+            work: info.monitorInfo.rcWork,
+            dpi: dx,
+            primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+        });
+        BOOL(1)
+    }
+
+    let mut list: Vec<Monitor> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(each),
+            LPARAM(&mut list as *mut Vec<Monitor> as isize),
+        );
+    }
+    if list.is_empty() {
+        list.push(system_monitor());
+    }
+    if !list.iter().any(|m| m.primary) {
+        list[0].primary = true;
+    }
+    list
+}
+
+/// The old single-screen answer, used only if enumeration fails.
+fn system_monitor() -> Monitor {
     let mut r = RECT::default();
     unsafe {
         let _ = SystemParametersInfoW(
@@ -355,7 +456,93 @@ pub fn work_area() -> RECT {
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         );
     }
-    r
+    Monitor {
+        device: String::new(),
+        work: r,
+        dpi: 96,
+        primary: true,
+    }
+}
+
+/// Snapshot of the displays: logging, pickers and monitor bookkeeping.
+pub fn monitors() -> Vec<Monitor> {
+    cache().clone()
+}
+
+/// The display a group belongs to. `None` is the primary; an unknown name (a
+/// monitor that was unplugged) also falls back to the primary.
+pub fn monitor_named(name: Option<&str>) -> Monitor {
+    let list = cache();
+    name.and_then(|n| list.iter().find(|m| m.device == n))
+        .or_else(|| list.iter().find(|m| m.primary))
+        .or_else(|| list.first())
+        .cloned()
+        .unwrap_or_else(system_monitor)
+}
+
+/// Usable rectangle of the display a group belongs to (`None` = primary).
+pub fn work_area_named(name: Option<&str>) -> RECT {
+    monitor_named(name).work
+}
+
+/// Display under a screen point; the nearest one when the point is between
+/// displays.
+pub fn monitor_at(pt: POINT) -> Monitor {
+    let list = cache();
+    list.iter()
+        .find(|m| inside(m.work, pt))
+        .or_else(|| list.iter().min_by_key(|m| distance_sq(m.work, pt)))
+        .cloned()
+        .unwrap_or_else(system_monitor)
+}
+
+/// Display holding most of `r`; the nearest one when it lies between displays.
+/// This is how a dropped tab learns which monitor it landed on.
+pub fn monitor_for_rect(r: RECT) -> Monitor {
+    let mut picked: Option<Monitor> = None;
+    let mut best = 0i64;
+    {
+        let list = cache();
+        for m in list.iter() {
+            let area = overlap(m.work, r);
+            if area > best {
+                best = area;
+                picked = Some(m.clone());
+            }
+        }
+    }
+    picked.unwrap_or_else(|| {
+        monitor_at(POINT {
+            x: (r.left + r.right) / 2,
+            y: (r.top + r.bottom) / 2,
+        })
+    })
+}
+
+/// The `monitor` value to store for a group on this display: `None` for the
+/// primary, so the common single-screen config stays free of device names.
+pub fn monitor_choice(m: &Monitor) -> Option<String> {
+    if m.primary {
+        None
+    } else {
+        Some(m.device.clone())
+    }
+}
+
+fn inside(r: RECT, p: POINT) -> bool {
+    p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+}
+
+fn overlap(a: RECT, b: RECT) -> i64 {
+    let w = (a.right.min(b.right) - a.left.max(b.left)).max(0) as i64;
+    let h = (a.bottom.min(b.bottom) - a.top.max(b.top)).max(0) as i64;
+    w * h
+}
+
+fn distance_sq(r: RECT, p: POINT) -> i64 {
+    let dx = (r.left - p.x).max(p.x - r.right).max(0) as i64;
+    let dy = (r.top - p.y).max(p.y - r.bottom).max(0) as i64;
+    dx * dx + dy * dy
 }
 
 /// Parse a `#rrggbb` colour (the `#` is optional) into a `COLORREF`.
@@ -399,15 +586,14 @@ pub fn tab_size(vertical: bool) -> (i32, i32) {
 /// True when a free tab at `a.x` (work-area offset) belongs against a vertical
 /// edge. The zone is measured with the long side, so a horizontal tab touching
 /// the edge counts as well.
-pub fn free_is_vertical(a: Anchor) -> bool {
-    let wa = work_area();
+pub fn free_is_vertical(wa: RECT, a: Anchor) -> bool {
     let width = wa.right - wa.left;
     a.x <= EDGE_SNAP || a.x + TAB_LONG >= width - EDGE_SNAP
 }
 
-/// Screen rect of the tab handle for `slot` on `edge`.
-pub fn tab_rect(edge: Edge, slot: usize) -> RECT {
-    let wa = work_area();
+/// Screen rect of the tab handle for `slot` on `edge`, on the display whose
+/// usable rectangle is `wa`.
+pub fn tab_rect(wa: RECT, edge: Edge, slot: usize) -> RECT {
     let i = slot as i32;
     match edge {
         Edge::Right => RECT {
@@ -437,10 +623,9 @@ pub fn tab_rect(edge: Edge, slot: usize) -> RECT {
     }
 }
 
-/// Screen rect of a freely anchored tab, clamped to the work area.
-pub fn anchored_rect(a: Anchor) -> RECT {
-    let wa = work_area();
-    let (w, h) = tab_size(free_is_vertical(a));
+/// Screen rect of a freely anchored tab, clamped to the display's work area.
+pub fn anchored_rect(wa: RECT, a: Anchor) -> RECT {
+    let (w, h) = tab_size(free_is_vertical(wa, a));
     let max_x = (wa.right - w).max(wa.left);
     let max_y = (wa.bottom - h).max(wa.top);
     let x = (wa.left + a.x).clamp(wa.left, max_x);
@@ -453,13 +638,13 @@ pub fn anchored_rect(a: Anchor) -> RECT {
     }
 }
 
-/// Anchor for a tab dropped as screen rect `r`.
+/// Anchor for a tab dropped as screen rect `r` on the display whose work area
+/// is `wa`.
 ///
 /// A drop against the left or right work-area edge snaps flush and becomes
 /// vertical; anywhere else the tab stays horizontal where it was dropped.
 /// Pure arithmetic on the final mouse position: nothing is polled.
-pub fn drop_anchor(r: RECT) -> Anchor {
-    let wa = work_area();
+pub fn drop_anchor(wa: RECT, r: RECT) -> Anchor {
     let width = wa.right - wa.left;
     let height = wa.bottom - wa.top;
     let mut x = r.left - wa.left;
@@ -477,9 +662,8 @@ pub fn drop_anchor(r: RECT) -> Anchor {
     }
 }
 
-/// Keep a rect inside the work area, moving it as little as possible.
-pub fn clamp_rect(mut r: RECT) -> RECT {
-    let wa = work_area();
+/// Keep a rect inside the given work area, moving it as little as possible.
+pub fn clamp_rect(wa: RECT, mut r: RECT) -> RECT {
     if r.right - r.left > wa.right - wa.left {
         r.right = r.left + (wa.right - wa.left);
     }
@@ -509,32 +693,30 @@ pub fn clamp_rect(mut r: RECT) -> RECT {
     r
 }
 
-/// Widest grid that still fits the current work area.
-pub fn max_cols() -> i32 {
-    let wa = work_area();
+/// Widest grid that still fits the given work area.
+pub fn max_cols(wa: RECT) -> i32 {
     let usable = (wa.right - wa.left) - PANEL_PAD * 2 - 16;
     (usable / CELL_W).clamp(MIN_COLS, MAX_COLS)
 }
 
-pub fn clamp_cols(cols: i32) -> i32 {
-    cols.clamp(MIN_COLS, max_cols())
+pub fn clamp_cols(wa: RECT, cols: i32) -> i32 {
+    cols.clamp(MIN_COLS, max_cols(wa))
 }
 
 /// Column count that best matches a panel width, so a drag snaps to cells.
-pub fn cols_for_width(width: i32) -> i32 {
+pub fn cols_for_width(wa: RECT, width: i32) -> i32 {
     let cells = (width - PANEL_PAD * 2).max(0);
-    clamp_cols((cells + CELL_W / 2) / CELL_W)
+    clamp_cols(wa, (cells + CELL_W / 2) / CELL_W)
 }
 
-pub fn panel_width(cols: i32) -> i32 {
-    clamp_cols(cols) * CELL_W + PANEL_PAD * 2
+pub fn panel_width(wa: RECT, cols: i32) -> i32 {
+    clamp_cols(wa, cols) * CELL_W + PANEL_PAD * 2
 }
 
-pub fn panel_size(items: usize, cols: i32) -> (i32, i32) {
-    let cols = clamp_cols(cols);
+pub fn panel_size(wa: RECT, items: usize, cols: i32) -> (i32, i32) {
+    let cols = clamp_cols(wa, cols);
     let rows = ((items.max(1) as i32) + cols - 1) / cols;
-    let wa = work_area();
-    let w = panel_width(cols);
+    let w = panel_width(wa, cols);
     let h = (PANEL_HEADER + rows * CELL_H + PANEL_PAD)
         .min(wa.bottom - wa.top - 90)
         .max(PANEL_HEADER + CELL_H + PANEL_PAD);
@@ -542,8 +724,7 @@ pub fn panel_size(items: usize, cols: i32) -> (i32, i32) {
 }
 
 /// Panel next to a free tab: it opens towards the side with more room.
-pub fn panel_rect_free(tab: RECT, size: (i32, i32)) -> RECT {
-    let wa = work_area();
+pub fn panel_rect_free(wa: RECT, tab: RECT, size: (i32, i32)) -> RECT {
     let (w, h) = size;
     let cx = (tab.left + tab.right) / 2;
     let cy = (tab.top + tab.bottom) / 2;
@@ -578,11 +759,11 @@ pub fn panel_rect_free(tab: RECT, size: (i32, i32)) -> RECT {
             bottom: top + h,
         }
     };
-    clamp_rect(r)
+    clamp_rect(wa, r)
 }
 
-/// Panel sits next to its tab, clamped inside the work area.
-pub fn panel_rect(edge: Edge, tab: RECT, size: (i32, i32)) -> RECT {
+/// Panel sits next to its tab, clamped inside the display's work area.
+pub fn panel_rect(wa: RECT, edge: Edge, tab: RECT, size: (i32, i32)) -> RECT {
     let (w, h) = size;
     let r = match edge {
         Edge::Right => RECT {
@@ -610,5 +791,106 @@ pub fn panel_rect(edge: Edge, tab: RECT, size: (i32, i32)) -> RECT {
             bottom: tab.bottom + 8 + h,
         },
     };
-    clamp_rect(r)
+    clamp_rect(wa, r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The primary display's work area in the tests: 1920 x 1040, so a 40 px
+    /// taskbar, which is the common case.
+    fn primary() -> RECT {
+        RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        }
+    }
+
+    /// A second display to the right, taller and with its own taskbar.
+    fn secondary() -> RECT {
+        RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        }
+    }
+
+    #[test]
+    fn docked_tabs_stack_on_their_own_display() {
+        let a = tab_rect(primary(), Edge::Right, 0);
+        assert_eq!(a.left, 1920 - TAB_THICK);
+        assert_eq!(a.top, TAB_START);
+
+        let b = tab_rect(primary(), Edge::Right, 1);
+        assert_eq!(b.top, TAB_START + TAB_LONG + TAB_GAP);
+
+        let c = tab_rect(secondary(), Edge::Right, 0);
+        assert_eq!(c.left, 3840 - TAB_THICK);
+        assert_eq!(c.top, TAB_START);
+    }
+
+    #[test]
+    fn anchored_tabs_stay_inside_their_display() {
+        let a = anchored_rect(secondary(), Anchor { x: 0, y: 0 });
+        assert_eq!((a.left, a.top), (1920, 0));
+
+        let b = anchored_rect(secondary(), Anchor { x: 9000, y: 9000 });
+        assert_eq!(b.right, 3840);
+        assert_eq!(b.bottom, 1080);
+    }
+
+    #[test]
+    fn dropping_near_a_side_edge_snaps_flush() {
+        let left = RECT {
+            left: 20,
+            top: 200,
+            right: 136,
+            bottom: 238,
+        };
+        assert_eq!(drop_anchor(primary(), left), Anchor { x: 0, y: 200 });
+
+        let middle = RECT {
+            left: 800,
+            top: 300,
+            right: 916,
+            bottom: 338,
+        };
+        assert_eq!(drop_anchor(primary(), middle), Anchor { x: 800, y: 300 });
+
+        // The same drop on the second display is measured from its corner.
+        let second = RECT {
+            left: 1930,
+            top: 100,
+            right: 2046,
+            bottom: 138,
+        };
+        assert_eq!(drop_anchor(secondary(), second), Anchor { x: 0, y: 100 });
+    }
+
+    #[test]
+    fn free_tabs_turn_vertical_only_against_side_edges() {
+        assert!(free_is_vertical(primary(), Anchor { x: 0, y: 400 }));
+        assert!(free_is_vertical(
+            primary(),
+            Anchor {
+                x: 1920 - TAB_THICK,
+                y: 400
+            }
+        ));
+        assert!(!free_is_vertical(primary(), Anchor { x: 700, y: 400 }));
+    }
+
+    #[test]
+    fn panels_are_clamped_to_the_work_area_they_open_on() {
+        let tab = tab_rect(secondary(), Edge::Right, 0);
+        let r = panel_rect(secondary(), Edge::Right, tab, (400, 500));
+        assert!(r.left >= 1920);
+        assert!(r.right <= 3840);
+        assert!(r.top >= 0);
+        assert!(r.bottom <= 1080);
+    }
 }

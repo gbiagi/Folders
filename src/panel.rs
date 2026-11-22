@@ -444,76 +444,28 @@ fn paint(app: &App, hwnd: HWND) {
     }
 }
 
-/// An open folder, traced from the 24 px SVG at
-/// `svgrepo.com/show/499604/folder-open.svg`: outer silhouette, the opening
-/// behind the flap, and the flap itself.
-const OPEN_FOLDER_OUTER: [(f32, f32); 14] = [
-    (2.0, 6.0),
-    (5.0, 3.0),
-    (7.75, 3.0),
-    (10.62, 4.21),
-    (11.72, 5.34),
-    (12.44, 5.65),
-    (16.44, 5.65),
-    (20.43, 9.36),
-    (21.98, 12.93),
-    (20.15, 17.49),
-    (16.44, 20.0),
-    (6.0, 20.0),
-    (3.15, 18.81),
-    (2.0, 16.0),
-];
+/// The header button's glyph: a diagonal arrow pointing up and to the right
+/// ("open this group's folder"), drawn in a 24 px design space.
+const ARROW_SHAFT: [(f32, f32); 4] = [(5.0, 17.0), (7.0, 19.0), (16.0, 10.0), (14.0, 8.0)];
+const ARROW_HEAD: [(f32, f32); 3] = [(22.0, 2.0), (19.0, 13.0), (11.0, 5.0)];
 
-const OPEN_FOLDER_HOLE: [(f32, f32); 12] = [
-    (18.38, 9.18),
-    (16.44, 7.65),
-    (12.44, 7.65),
-    (10.29, 6.74),
-    (9.18, 5.6),
-    (8.29, 5.22),
-    (7.75, 5.0),
-    (5.0, 5.0),
-    (4.0, 6.0),
-    (4.0, 14.45),
-    (5.04, 11.25),
-    (7.89, 9.18),
-];
-
-const OPEN_FOLDER_FLAP: [(f32, f32); 8] = [
-    (5.03, 17.75),
-    (6.94, 11.87),
-    (7.89, 11.18),
-    (19.44, 11.18),
-    (20.12, 12.18),
-    (18.3, 16.74),
-    (16.44, 18.0),
-    (6.0, 18.0),
-];
-
-/// The header's "open group folder" button. The glyph is three filled
-/// polygons in the icon's own 24 px design space, so it is drawn in code and
-/// needs no bitmap or resource.
+/// The header's "open group folder" button. The arrow is filled geometry, so
+/// there is no bitmap or resource to keep in sync.
 fn paint_folder_button(app: &App, hdc: HDC, rc: &RECT, idx: usize) {
     let b = folder_rect(rc);
     let hot = app.folder_hot == Some(idx);
-    let bg = if hot {
-        render::rgb(44, 44, 52)
-    } else {
-        render::rgb(24, 24, 27)
-    };
     if hot {
-        render::round_fill(hdc, &b, 6, bg);
+        render::round_fill(hdc, &b, 6, render::rgb(44, 44, 52));
     }
     let ink = if hot {
         render::rgb(240, 240, 248)
     } else {
         render::rgb(206, 206, 216)
     };
-    // 24 px design space scaled to 18 px, inset 4 px in the 24 px button.
-    let (x, y) = (b.left + 4, b.top + 4);
-    render::polygon(hdc, &glyph(&OPEN_FOLDER_OUTER, x, y), ink);
-    render::polygon(hdc, &glyph(&OPEN_FOLDER_HOLE, x, y), bg);
-    render::polygon(hdc, &glyph(&OPEN_FOLDER_FLAP, x, y), ink);
+    // 24 px design space scaled to 15 px and centred in the 24 px button.
+    let (x, y) = (b.left + 3, b.top + 3);
+    render::polygon(hdc, &glyph(&ARROW_SHAFT, x, y), ink);
+    render::polygon(hdc, &glyph(&ARROW_HEAD, x, y), ink);
 }
 
 /// Map a glyph's outline from its design space to device pixels.

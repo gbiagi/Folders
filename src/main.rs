@@ -52,8 +52,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_C
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, LoadCursorW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HMENU,
-    IDC_ARROW, MSG, SW_HIDE, WM_DISPLAYCHANGE, WM_HOTKEY, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    IDC_ARROW, MSG, SPI_SETWORKAREA, SW_HIDE, WM_DISPLAYCHANGE, WM_HOTKEY, WM_SETTINGCHANGE,
+    WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::app::App;
@@ -106,13 +106,13 @@ unsafe extern "system" fn hotkey_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
-            // Monitors changed: tabs are placed from the current work area.
-            let _ = app::try_with(|a| {
-                let n = a.groups.len();
-                for i in 0..n {
-                    tab::reposition(a, i);
-                }
-            });
+            // Monitors changed: re-read their work areas and re-place everything.
+            let _ = app::try_with(|a| a.reflow());
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE if wp.0 as u32 == SPI_SETWORKAREA.0 => {
+            // The taskbar moved or changed size: the usable areas changed too.
+            let _ = app::try_with(|a| a.reflow());
             LRESULT(0)
         }
         m if m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
@@ -165,6 +165,15 @@ fn main() {
         let cfg = config::Config::load();
         crate::log!("root           : {}", cfg.root);
         crate::log!("groups         : {}", cfg.groups.len());
+        for m in config::monitors() {
+            crate::log!(
+                "display        : {} {:?} @ {} dpi{}",
+                m.device,
+                m.work,
+                m.dpi,
+                if m.primary { " (primary)" } else { "" }
+            );
+        }
 
         startup::apply(cfg.autostart);
 

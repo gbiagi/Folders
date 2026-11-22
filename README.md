@@ -6,16 +6,17 @@ the group's panel only appears while you are using it.
 
 ![Tabs on the desktop: rounded, pill-shaped and docked](docs/groups-desktop.jpg)
 
-Status: **phase 8** — groups, tabs, panels, icons and launching work; every tab can
-be edited (name, colour, opacity, shape, font, size, weight, label position),
-reordered and dragged anywhere on screen, a panel's grid can be widened or
-narrowed by hand, a group can be deleted after a confirmation (its folder goes to
-the Recycle Bin), right-clicking an icon gives a small file menu, the open panel
-has a button that opens its folder in Explorer, desktop icons can be dropped onto
-a tab, and a tray icon carries the global actions and the autostart switch.
-Dragging icons *between* groups, and the full shell extension menu with
-third-party entries, remain out of scope for now. It ships as a single portable
-exe — see [Packaging](#packaging).
+Status: **phase 10, in progress** — groups, tabs, panels, icons and launching work;
+every tab can be edited (name, colour, opacity, shape, font, size, weight, label
+position), reordered and dragged anywhere on any display, a panel's grid can be
+widened or narrowed by hand, a group can be deleted after a confirmation (its
+folder goes to the Recycle Bin), right-clicking an icon gives a small file menu,
+the open panel has a button that opens its folder in Explorer, desktop icons can
+be dropped onto a tab, and a tray icon carries the global actions and the
+autostart switch. Per-monitor work areas are in; DPI-scaled metrics and
+Direct2D/DirectWrite rendering are next. Dragging icons *between* groups, and the
+full shell extension menu with third-party entries, remain out of scope. It ships
+as a single portable exe — see [Packaging](#packaging).
 
 ## How it works
 
@@ -33,6 +34,10 @@ exe — see [Packaging](#packaging).
   work-area edge it snaps flush and stands **vertical**; dragged away from the
   edge it turns horizontal again. The orientation is derived from the stored
   anchor when the tab is painted, so nothing is polled or tracked.
+- **Every display keeps its own layout.** Tabs and panels use their monitor's
+  work area, so dock stacks, free positions and panels stay on the screen they
+  belong to and respect that screen's taskbar. Layout is re-read on
+  `WM_DISPLAYCHANGE` and when the taskbar moves; nothing is polled.
 - Tabs can be recoloured and their collapsed opacity adjusted per group from the
   **Edit** window.
 - The same window **restyles the tab**: square, rounded or pill corners, four font
@@ -60,10 +65,10 @@ exe — see [Packaging](#packaging).
   while the menu is up and closes once an entry runs. This is an app-owned menu,
   not the full shell extension menu: entries added by installed programs
   (7-Zip, Git, antivirus...) are not listed.
-- **The open panel has a folder button** at the end of its title line: an open
-  folder. One click opens the group's folder in Explorer, so moving files around
-  or copying paths does not need a second trip through the desktop. The cursor
-  turns into a hand over it.
+- **The open panel has a folder button** at the end of its title line: a small
+  arrow pointing up and to the right. One click opens the group's folder in
+  Explorer, so moving files around or copying paths does not need a second trip
+  through the desktop. The cursor turns into a hand over it.
 - **Deleting a group asks first.** Right-click a tab and choose *Delete group...*:
   the confirmation names the group, counts what is inside and shows the exact
   path. *Delete* sends the folder and everything in it to the Windows **Recycle
@@ -220,8 +225,13 @@ the exe instead (see [Packaging](#packaging)).
 - `groups[]` — `folder` name plus its position. `anchor: null` means docked to
   `edge` at `slot`; an `anchor` is a work-area-relative offset (top-left of the
   tab) and survives monitor or taskbar changes by being clamped back on screen.
-  Two groups on the same edge with different slots stack along it. Deleting a
-  group removes its entry here once its folder has been recycled.
+  Two groups on the same edge of the same display with different slots stack
+  along it; each display keeps its own stack. Deleting a group removes its entry
+  here once its folder has been recycled.
+- `monitor` — device name of the display the group lives on
+  (`"\\\\.\\DISPLAY2"`), omitted for the primary. Dragging a tab to another
+  display writes it; if that display is unplugged the group returns to the
+  primary.
 - `opacity` — opacity of the collapsed tab in percent (`30`–`100`, default `75`);
   omitted while the default applies.
 - `color` — tab accent as `"#rrggbb"`; `null` (or omitted) uses the per-slot
@@ -302,8 +312,6 @@ The single timer is a 2 s watchdog that checks whether the desktop host moved.
 
 - Windows must show the desktop (`Win+D`) for the tabs to be visible. That is
   the price of not being a topmost overlay.
-- Layout uses the primary monitor work area; a tab dragged to another monitor
-  snaps back to the primary. Per-monitor anchors are on the roadmap.
 - The icon menu is app-owned, not the shell's: it offers Open / Run as
   administrator / Open with / Show in Explorer / Properties but not entries
   installed by other programs (7-Zip, Git, antivirus...). Drag and drop is only
@@ -317,8 +325,9 @@ The single timer is a 2 s watchdog that checks whether the desktop host moved.
 - A folder created while the app is running appears after a restart.
 - A panel never grows taller than the work area, so a group with many items and
   only one or two columns still clips at the bottom.
-- Icons come from the shell image list at 48 px (32 px fallback); per-monitor
-  DPI scaling for the panel is basic.
+- Icons come from the shell image list at 48 px (32 px fallback). Layout is in
+  physical pixels, so on a scaled display (125 %, 150 %...) the tabs and text are
+  smaller than other apps; DPI-scaled metrics are the next phase.
 - The tray icon is a placeholder drawn in code until a designed one replaces it.
 
 ## Roadmap
@@ -335,7 +344,7 @@ The single timer is a 2 s watchdog that checks whether the desktop host moved.
 | ✅ 7 | Delete a group: confirmation dialog, folder to the Recycle Bin, tabs rebuilt |
 | ✅ 8 | Item menu (open, run as administrator, open with, reveal, properties) and the panel's folder button |
 | 9 | Optional "hide desktop icons" mode with a guaranteed restore |
-| 10 | Per-monitor work areas; Direct2D icons and DPI-crisp rendering |
+| ▶ 10 | Per-monitor work areas ✅; DPI-scaled metrics and Direct2D/DirectWrite text and icons still to come |
 | 11 | Installer (Inno Setup or MSI) with a designed icon and code signing |
 
 ## Development notes
@@ -424,12 +433,20 @@ The single timer is a 2 s watchdog that checks whether the desktop host moved.
   an entry has been chosen.
 - The header's folder button reuses the resize grip's pattern: `App::folder_hot`
   is set from the panel's `WM_MOUSEMOVE`, cleared when the panel hides, and
-  `WM_SETCURSOR` returns `IDC_HAND` over it. The open-folder glyph is traced from
-  the SVG's 24 px outline as three filled polygons (silhouette, opening, front
-  flap) and drawn per paint with `Polygon`, so there is no bitmap or resource to
-  keep in sync. It is not loaded from the SVG at runtime: GDI has no path
-  fallback for the even-odd fill, and decoding an SVG would mean a new
-  dependency in a portable exe.
+  `WM_SETCURSOR` returns `IDC_HAND` over it. The arrow is two filled polygons
+  (shaft and head) in a 24 px design space, drawn at 75 % per paint with
+  `Polygon`, so there is no bitmap or resource to keep in sync.
+- Layout is monitor-relative, not screen-relative. `config::monitors()` enumerates
+  the displays once and caches `GetMonitorInfoW.rcWork` per device (the usable
+  rectangle, so a secondary taskbar is respected), refreshing on
+  `WM_DISPLAYCHANGE` and on `WM_SETTINGCHANGE(SPI_SETWORKAREA)`. A group stores
+  the device it lives on (`None` = primary), slots are unique per display and
+  edge, and a dropped tab takes its anchor relative to the display it landed on
+  (`monitor_for_rect`). Panels are sized and clamped inside that display, so a
+  docked tab on a 1366-wide screen does not open a panel off its edge. When a
+  display disappears its groups fall back to the primary and duplicate slots are
+  reassigned (`App::settle_monitors`). The DPI of every display is cached with it,
+  ready for the next phase, which scales the fixed pixel metrics.
 
 ## License
 
