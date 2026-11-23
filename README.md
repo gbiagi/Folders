@@ -6,17 +6,18 @@ the group's panel only appears while you are using it.
 
 ![Tabs on the desktop: rounded, pill-shaped and docked](docs/groups-desktop.jpg)
 
-Status: **phase 10, in progress** — groups, tabs, panels, icons and launching work;
+Status: **phase 10 complete** — groups, tabs, panels, icons and launching work;
 every tab can be edited (name, colour, opacity, shape, font, size, weight, label
 position), reordered and dragged anywhere on any display, a panel's grid can be
 widened or narrowed by hand, a group can be deleted after a confirmation (its
 folder goes to the Recycle Bin), right-clicking an icon gives a small file menu,
 the open panel has a button that opens its folder in Explorer, desktop icons can
 be dropped onto a tab, and a tray icon carries the global actions and the
-autostart switch. Per-monitor work areas are in; DPI-scaled metrics and
-Direct2D/DirectWrite rendering are next. Dragging icons *between* groups, and the
-full shell extension menu with third-party entries, remain out of scope. It ships
-as a single portable exe — see [Packaging](#packaging).
+autostart switch. Every display keeps its own layout and its own scaling: tab and
+panel measurements, fonts and icons follow the screen's DPI. Dragging icons
+*between* groups, and the full shell extension menu with third-party entries,
+remain out of scope. It ships as a single portable exe — see
+[Packaging](#packaging).
 
 ## How it works
 
@@ -26,10 +27,11 @@ as a single portable exe — see [Packaging](#packaging).
 - The root defaults to `%USERPROFILE%\Groups` and is created on first run. It is
   deliberately outside `%USERPROFILE%\Desktop` so the groups never show up as
   desktop icons.
-- Every group gets a **tab** (`116 × 38 px`). Vertical tabs on the left and right
-  edges are `38 × 116 px`; top and bottom tabs stay horizontal. Several groups on
-  the same edge stack along it in `slot` order; a tab can also be dragged
-  anywhere on the screen and stays exactly there (`anchor` in the config).
+- Every group gets a **tab** (`116 × 38` logical px at 96 dpi). Vertical tabs on
+  the left and right edges are `38 × 116`; top and bottom tabs stay horizontal.
+  Several groups on the same edge stack along it in `slot` order; a tab can also
+  be dragged anywhere on the screen and stays exactly there (`anchor` in the
+  config).
 - A free tab is **horizontal by default**. Dropped against the left or right
   work-area edge it snaps flush and stands **vertical**; dragged away from the
   edge it turns horizontal again. The orientation is derived from the stored
@@ -38,6 +40,12 @@ as a single portable exe — see [Packaging](#packaging).
   work area, so dock stacks, free positions and panels stay on the screen they
   belong to and respect that screen's taskbar. Layout is re-read on
   `WM_DISPLAYCHANGE` and when the taskbar moves; nothing is polled.
+- **Tabs and panels follow the display's scaling.** All sizes are authored for
+  96 dpi and multiplied by each screen's effective DPI, so a 100 % screen gets a
+  116 × 38 tab and a 150 % screen gets a 174 × 57 one: fonts, icon cells, padding,
+  corner radii and the folder arrow grow with it. Icons are taken from the
+  shell's 256 px image list and drawn at the cell size, so they stay sharp on a
+  scaled display. Re-layout happens on `WM_DPICHANGED`, without polling.
 - Tabs can be recoloured and their collapsed opacity adjusted per group from the
   **Edit** window.
 - The same window **restyles the tab**: square, rounded or pill corners, four font
@@ -325,9 +333,9 @@ The single timer is a 2 s watchdog that checks whether the desktop host moved.
 - A folder created while the app is running appears after a restart.
 - A panel never grows taller than the work area, so a group with many items and
   only one or two columns still clips at the bottom.
-- Icons come from the shell image list at 48 px (32 px fallback). Layout is in
-  physical pixels, so on a scaled display (125 %, 150 %...) the tabs and text are
-  smaller than other apps; DPI-scaled metrics are the next phase.
+- Icons come from the shell's 256 px image list and are resampled to the grid
+  cell. A few older icons only ship a 32 px bitmap, so they can look soft when
+  drawn large.
 - The tray icon is a placeholder drawn in code until a designed one replaces it.
 
 ## Roadmap
@@ -344,7 +352,7 @@ The single timer is a 2 s watchdog that checks whether the desktop host moved.
 | ✅ 7 | Delete a group: confirmation dialog, folder to the Recycle Bin, tabs rebuilt |
 | ✅ 8 | Item menu (open, run as administrator, open with, reveal, properties) and the panel's folder button |
 | 9 | Optional "hide desktop icons" mode with a guaranteed restore |
-| ▶ 10 | Per-monitor work areas ✅; DPI-scaled metrics and Direct2D/DirectWrite text and icons still to come |
+| ✅ 10 | Per-monitor work areas and DPI-scaled metrics: layout, fonts, icons, editor and dialogs follow each display's scale |
 | 11 | Installer (Inno Setup or MSI) with a designed icon and code signing |
 
 ## Development notes
@@ -439,14 +447,36 @@ The single timer is a 2 s watchdog that checks whether the desktop host moved.
 - Layout is monitor-relative, not screen-relative. `config::monitors()` enumerates
   the displays once and caches `GetMonitorInfoW.rcWork` per device (the usable
   rectangle, so a secondary taskbar is respected), refreshing on
-  `WM_DISPLAYCHANGE` and on `WM_SETTINGCHANGE(SPI_SETWORKAREA)`. A group stores
-  the device it lives on (`None` = primary), slots are unique per display and
-  edge, and a dropped tab takes its anchor relative to the display it landed on
-  (`monitor_for_rect`). Panels are sized and clamped inside that display, so a
-  docked tab on a 1366-wide screen does not open a panel off its edge. When a
-  display disappears its groups fall back to the primary and duplicate slots are
-  reassigned (`App::settle_monitors`). The DPI of every display is cached with it,
-  ready for the next phase, which scales the fixed pixel metrics.
+  `WM_DISPLAYCHANGE`, `WM_DPICHANGED` and on
+  `WM_SETTINGCHANGE(SPI_SETWORKAREA)`. A group stores the device it lives on
+  (`None` = primary), slots are unique per display and edge, and a dropped tab
+  takes its anchor relative to the display it landed on (`monitor_for_rect`).
+  Panels are sized and clamped inside that display, so a docked tab on a
+  1366-wide screen does not open a panel off its edge. When a display
+  disappears its groups fall back to the primary and duplicate slots are
+  reassigned (`App::settle_monitors`).
+- Density is part of the work area: `config::Area` is an `rcWork` plus a
+  `config::Scale`, and every geometry function takes one. The constants stay
+  written in 96-dpi pixels (`TAB_THICK`, `CELL_W`, `PANEL_HEADER`...), so layout
+  math is unchanged while `Scale::px` multiplies at the edge. A free tab's
+  `anchor` is stored in those same units (`Scale::unpx` when dropped,
+  `Scale::px` when painted), so it survives a scaling change; `cols` is a count
+  and needs no conversion. Painter code receives `Group::scale()` and scales
+  fonts, cells, radii and the arrow with it; icons come from `SHIL_JUMBO`
+  (256 px, `SHIL_EXTRALARGE` fallback) and are shrunk by `DrawIconEx` to the
+  physical cell, so they are not blurry at 150 %.
+- The editor and the prompt dialogs lay themselves out in a fixed 96-dpi space
+  and paint through an `MM_ANISOTROPIC` mapping (`SetWindowExtEx` = design size,
+  `SetViewportExtEx` = client pixels). That scales every shape and GDI font
+  without touching each constant, and hit tests divide the cursor position by the
+  same factor (`cursor_pos`, `to_logical`). The `EDIT` control is a real child
+  window, so its rect and font are scaled explicitly.
+- Text is still GDI, deliberately. DirectWrite would need an
+  `IDWriteTextRenderer` and a text layout per label to keep word wrapping and
+  ellipsis, and Direct2D render targets would fight the `SetWindowRgn` shapes
+  these windows use; for 9–18 px labels at ClearType quality the visual gain does
+  not pay for the size and per-paint cost. DPI scaling was the real problem, and
+  it is solved with scaled metrics instead.
 
 ## License
 

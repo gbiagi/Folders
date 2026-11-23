@@ -13,13 +13,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetClientRect, GetCursorPos, GetWindowLongPtrW, LoadCursorW,
     SetCursor, SetLayeredWindowAttributes, SetWindowLongPtrW, GWLP_USERDATA, HMENU, HTCLIENT,
-    IDC_HAND, IDC_SIZEWE, LWA_ALPHA, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    IDC_HAND, IDC_SIZEWE, LWA_ALPHA, WM_CAPTURECHANGED, WM_DPICHANGED, WM_DPICHANGED_AFTERPARENT,
+    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::app::{self, App};
-use crate::config::{CELL_H, CELL_W, PANEL_GRIP, PANEL_HEADER, PANEL_PAD};
+use crate::config::{self, Scale};
 use crate::render::{self, text_in, with_font};
 use crate::{prompt, shell};
 
@@ -86,7 +86,8 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     let hot = if grip { Some(i) } else { None };
                     let mut c = pt;
                     let _ = ScreenToClient(hwnd, &mut c);
-                    let folder = if grip || !over_folder(hwnd, c) {
+                    let scale = a.groups[i].scale();
+                    let folder = if grip || !over_folder(hwnd, c, scale) {
                         None
                     } else {
                         Some(i)
@@ -139,7 +140,7 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
                     let _ = ScreenToClient(hwnd, &mut pt);
-                    if over_folder(hwnd, pt) {
+                    if over_folder(hwnd, pt, a.groups[i].scale()) {
                         folder = Some(i);
                         return;
                     }
@@ -200,6 +201,12 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let _ = app::try_with(|a| a.resize_cancel());
             LRESULT(0)
         }
+        WM_DPICHANGED | WM_DPICHANGED_AFTERPARENT => {
+            // Settings > Scale: re-read the density and re-place every window.
+            let _ = app::try_with(|a| a.reflow());
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
         WM_SETCURSOR if (lp.0 as u32 & 0xFFFF) as u32 == HTCLIENT => {
             let (grip, hand) = app::try_with(|a| match index(hwnd) {
                 Some(_) if a.resize.is_some() => (true, false),
@@ -208,7 +215,7 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     let _ = GetCursorPos(&mut pt);
                     let grip = a.grip_at(i, pt.x, pt.y);
                     let _ = ScreenToClient(hwnd, &mut pt);
-                    (grip, !grip && over_folder(hwnd, pt))
+                    (grip, !grip && over_folder(hwnd, pt, a.groups[i].scale()))
                 }
                 None => (false, false),
             })
@@ -261,22 +268,22 @@ fn track_leave(hwnd: HWND) {
 }
 
 /// The "open group folder" button, at the end of the panel's title line.
-fn folder_rect(rc: &RECT) -> RECT {
-    let size = 24;
+fn folder_rect(rc: &RECT, scale: Scale) -> RECT {
+    let size = scale.px(24);
     RECT {
-        left: rc.right - PANEL_PAD - size,
-        top: rc.top + 12,
-        right: rc.right - PANEL_PAD,
-        bottom: rc.top + 12 + size,
+        left: rc.right - scale.px(config::PANEL_PAD) - size,
+        top: rc.top + scale.px(12),
+        right: rc.right - scale.px(config::PANEL_PAD),
+        bottom: rc.top + scale.px(12) + size,
     }
 }
 
-fn over_folder(hwnd: HWND, client: POINT) -> bool {
+fn over_folder(hwnd: HWND, client: POINT, scale: Scale) -> bool {
     let mut rc = RECT::default();
     unsafe {
         let _ = GetClientRect(hwnd, &mut rc);
     }
-    app::point_in(folder_rect(&rc), client)
+    app::point_in(folder_rect(&rc, scale), client)
 }
 
 fn open_folder(idx: usize) {
@@ -311,6 +318,11 @@ fn paint(app: &App, hwnd: HWND) {
     let g = &app.groups[idx];
     let items = &g.items;
     let accent = g.accent();
+    let s = g.scale();
+    let pad = s.px(config::PANEL_PAD);
+    let header = s.px(config::PANEL_HEADER);
+    let cell_w = s.px(config::CELL_W);
+    let cell_h = s.px(config::CELL_H);
 
     unsafe {
         let mut ps = PAINTSTRUCT::default();
@@ -321,17 +333,17 @@ fn paint(app: &App, hwnd: HWND) {
         render::fill(hdc, &rc, render::rgb(24, 24, 27));
 
         let mut bar = rc;
-        bar.bottom = rc.top + 3;
+        bar.bottom = rc.top + s.px(3).max(1);
         render::fill(hdc, &bar, accent);
 
         // header
         let mut title = RECT {
-            left: rc.left + PANEL_PAD + 4,
-            top: rc.top + 10,
-            right: rc.right - PANEL_PAD - 30,
-            bottom: rc.top + 40,
+            left: rc.left + pad + s.px(4),
+            top: rc.top + s.px(10),
+            right: rc.right - pad - s.px(30),
+            bottom: rc.top + s.px(40),
         };
-        let f = render::font(23, 600, "Segoe UI", 0);
+        let f = render::font(s.px(23), 600, "Segoe UI", 0);
         with_font(hdc, f, || {
             text_in(
                 hdc,
@@ -341,13 +353,13 @@ fn paint(app: &App, hwnd: HWND) {
                 DT_SINGLELINE | DT_END_ELLIPSIS,
             );
         });
-        paint_folder_button(app, hdc, &rc, idx);
+        paint_folder_button(app, hdc, &rc, idx, s);
 
         let mut sub = RECT {
-            left: rc.left + PANEL_PAD + 4,
-            top: rc.top + 40,
-            right: rc.right - PANEL_PAD,
-            bottom: rc.top + 56,
+            left: rc.left + pad + s.px(4),
+            top: rc.top + s.px(40),
+            right: rc.right - pad,
+            bottom: rc.top + s.px(56),
         };
         let count = items.len();
         let sub_text = if count == 1 {
@@ -355,7 +367,7 @@ fn paint(app: &App, hwnd: HWND) {
         } else {
             format!("{count} items")
         };
-        let f = render::font(12, 400, "Segoe UI", 0);
+        let f = render::font(s.px(12), 400, "Segoe UI", 0);
         with_font(hdc, f, || {
             text_in(
                 hdc,
@@ -367,22 +379,22 @@ fn paint(app: &App, hwnd: HWND) {
         });
 
         let mut line = rc;
-        line.top = PANEL_HEADER - 1;
-        line.bottom = PANEL_HEADER;
-        line.left += PANEL_PAD;
-        line.right -= PANEL_PAD;
+        line.top = header - 1;
+        line.bottom = header;
+        line.left += pad;
+        line.right -= pad;
         render::fill(hdc, &line, render::rgb(48, 48, 55));
 
-        paint_grips(app, hdc, &rc, idx);
+        paint_grips(app, hdc, &rc, idx, s);
 
         if items.is_empty() {
             let mut r = RECT {
-                left: rc.left + PANEL_PAD,
-                top: PANEL_HEADER + 40,
-                right: rc.right - PANEL_PAD,
-                bottom: PANEL_HEADER + 80,
+                left: rc.left + pad,
+                top: header + s.px(40),
+                right: rc.right - pad,
+                bottom: header + s.px(80),
             };
-            let f = render::font(13, 400, "Segoe UI", 0);
+            let f = render::font(s.px(13), 400, "Segoe UI", 0);
             with_font(hdc, f, || {
                 text_in(
                     hdc,
@@ -396,38 +408,40 @@ fn paint(app: &App, hwnd: HWND) {
             return;
         }
 
-        let label_font = render::font(12, 400, "Segoe UI", 0);
-        let cols = g.cols.max(1);
+        let label_font = render::font(s.px(12), 400, "Segoe UI", 0);
+        // A group can move to a display that has fewer logical columns; the
+        // stored choice stays, but the grid has to fit the screen it is on.
+        let cols = config::clamp_cols(g.area(), g.cols).max(1);
         for (i, item) in items.iter().enumerate() {
             let col = (i as i32) % cols;
             let row = (i as i32) / cols;
-            let x = rc.left + PANEL_PAD + col * CELL_W;
-            let y = rc.top + PANEL_HEADER + row * CELL_H;
+            let x = rc.left + pad + col * cell_w;
+            let y = rc.top + header + row * cell_h;
 
             if app.hover == Some((idx, i)) {
                 let hl = RECT {
-                    left: x + 2,
-                    top: y + 2,
-                    right: x + CELL_W - 2,
-                    bottom: y + CELL_H - 4,
+                    left: x + s.px(2),
+                    top: y + s.px(2),
+                    right: x + cell_w - s.px(2),
+                    bottom: y + cell_h - s.px(4),
                 };
-                render::round_fill(hdc, &hl, 8, render::rgb(44, 44, 52));
+                render::round_fill(hdc, &hl, s.px(8), render::rgb(44, 44, 52));
             }
 
-            let icon_size = 44;
+            let icon_size = s.px(44);
             render::icon(
                 hdc,
                 item.icon,
-                x + (CELL_W - icon_size) / 2,
-                y + 6,
+                x + (cell_w - icon_size) / 2,
+                y + s.px(6),
                 icon_size,
             );
 
             let mut lr = RECT {
-                left: x + 3,
-                top: y + 54,
-                right: x + CELL_W - 3,
-                bottom: y + CELL_H - 4,
+                left: x + s.px(3),
+                top: y + s.px(54),
+                right: x + cell_w - s.px(3),
+                bottom: y + cell_h - s.px(4),
             };
             with_font(hdc, label_font, || {
                 text_in(
@@ -451,33 +465,34 @@ const ARROW_HEAD: [(f32, f32); 3] = [(22.0, 2.0), (19.0, 13.0), (11.0, 5.0)];
 
 /// The header's "open group folder" button. The arrow is filled geometry, so
 /// there is no bitmap or resource to keep in sync.
-fn paint_folder_button(app: &App, hdc: HDC, rc: &RECT, idx: usize) {
-    let b = folder_rect(rc);
+fn paint_folder_button(app: &App, hdc: HDC, rc: &RECT, idx: usize, scale: Scale) {
+    let b = folder_rect(rc, scale);
     let hot = app.folder_hot == Some(idx);
     if hot {
-        render::round_fill(hdc, &b, 6, render::rgb(44, 44, 52));
+        render::round_fill(hdc, &b, scale.px(6), render::rgb(44, 44, 52));
     }
     let ink = if hot {
         render::rgb(240, 240, 248)
     } else {
         render::rgb(206, 206, 216)
     };
-    // 24 px design space scaled to 15 px and centred in the 24 px button.
-    let (x, y) = (b.left + 3, b.top + 3);
-    render::polygon(hdc, &glyph(&ARROW_SHAFT, x, y), ink);
-    render::polygon(hdc, &glyph(&ARROW_HEAD, x, y), ink);
+    // 24 px design space scaled with the display, centred in the button.
+    let (x, y) = (b.left + scale.px(3), b.top + scale.px(3));
+    let k = scale.f(0.75);
+    render::polygon(hdc, &glyph(&ARROW_SHAFT, x, y, k), ink);
+    render::polygon(hdc, &glyph(&ARROW_HEAD, x, y, k), ink);
 }
 
 /// Map a glyph's outline from its design space to device pixels.
-fn glyph<const N: usize>(src: &[(f32, f32); N], x: i32, y: i32) -> [POINT; N] {
+fn glyph<const N: usize>(src: &[(f32, f32); N], x: i32, y: i32, k: f32) -> [POINT; N] {
     std::array::from_fn(|i| POINT {
-        x: x + (src[i].0 * 0.75).round() as i32,
-        y: y + (src[i].1 * 0.75).round() as i32,
+        x: x + (src[i].0 * k).round() as i32,
+        y: y + (src[i].1 * k).round() as i32,
     })
 }
 
 /// Hint for the drag handles: a short bar on each edge that can move.
-fn paint_grips(app: &App, hdc: HDC, rc: &RECT, idx: usize) {
+fn paint_grips(app: &App, hdc: HDC, rc: &RECT, idx: usize, scale: Scale) {
     let (left, right) = app.grip_edges(idx);
     if !left && !right {
         return;
@@ -487,9 +502,10 @@ fn paint_grips(app: &App, hdc: HDC, rc: &RECT, idx: usize) {
     } else {
         render::rgb(60, 60, 70)
     };
-    let h = 44;
+    let h = scale.px(44);
     let top = (rc.top + rc.bottom - h) / 2;
-    let (inset, outer) = (PANEL_GRIP - 3, PANEL_GRIP);
+    let outer = scale.px(config::PANEL_GRIP);
+    let inset = outer - scale.px(3);
     if left {
         let g = RECT {
             left: rc.left + inset,
@@ -497,7 +513,7 @@ fn paint_grips(app: &App, hdc: HDC, rc: &RECT, idx: usize) {
             right: rc.left + outer,
             bottom: top + h,
         };
-        render::round_fill(hdc, &g, 2, color);
+        render::round_fill(hdc, &g, scale.px(2).max(1), color);
     }
     if right {
         let g = RECT {
@@ -506,6 +522,6 @@ fn paint_grips(app: &App, hdc: HDC, rc: &RECT, idx: usize) {
             right: rc.right - inset,
             bottom: top + h,
         };
-        render::round_fill(hdc, &g, 2, color);
+        render::round_fill(hdc, &g, scale.px(2).max(1), color);
     }
 }

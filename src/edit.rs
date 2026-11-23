@@ -12,10 +12,10 @@ use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BeginPath, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush,
-    DeleteDC, DeleteObject, EndPaint, EndPath, GetMonitorInfoW, InvalidateRect, MonitorFromPoint,
-    RestoreDC, RoundRect, SaveDC, ScreenToClient, SelectClipPath, SelectObject, SetBkColor,
-    SetTextColor, DT_CENTER, DT_SINGLELINE, HBRUSH, HDC, HGDIOBJ, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, RGN_AND, SRCCOPY,
+    DeleteDC, DeleteObject, EndPaint, EndPath, InvalidateRect, RestoreDC, RoundRect, SaveDC,
+    ScreenToClient, SelectClipPath, SelectObject, SetBkColor, SetMapMode, SetTextColor,
+    SetViewportExtEx, SetWindowExtEx, DT_CENTER, DT_SINGLELINE, HBRUSH, HDC, HGDIOBJ,
+    MM_ANISOTROPIC, MM_TEXT, PAINTSTRUCT, RGN_AND, SRCCOPY,
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -33,7 +33,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 
-use crate::config::{Align, Shape, TabStyle, FONTS, MAX_FONT, MAX_OPACITY, MIN_FONT, MIN_OPACITY};
+use crate::config::{
+    Align, Scale, Shape, TabStyle, FONTS, MAX_FONT, MAX_OPACITY, MIN_FONT, MIN_OPACITY,
+};
 use crate::render::{self, with_font};
 use crate::tab::{self, Bar};
 
@@ -128,6 +130,9 @@ struct Edit {
     edit: HWND,
     font: windows::Win32::Graphics::Gdi::HFONT,
     brush: HBRUSH,
+    /// Density of the display the dialog opened on. The layout constants below
+    /// are logical (96-dpi) units and are mapped to device pixels while painting.
+    scale: Scale,
     title: String,
     note: String,
     opacity: u8,
@@ -157,15 +162,12 @@ pub fn ask(title: &str, values: &Values, auto: COLORREF, note: Option<&str>) -> 
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
-        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let _ = GetMonitorInfoW(mon, &mut mi);
-        let wa = mi.rcWork;
-        let x = wa.left + (wa.right - wa.left - W) / 2;
-        let y = wa.top + (wa.bottom - wa.top - H) / 2;
+        let mon = crate::config::monitor_at(pt);
+        let wa = mon.work;
+        let scale = mon.scale();
+        let (w, h) = (scale.px(W), scale.px(H));
+        let x = wa.left + (wa.right - wa.left - w) / 2;
+        let y = wa.top + (wa.bottom - wa.top - h) / 2;
 
         let win = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -174,8 +176,8 @@ pub fn ask(title: &str, values: &Values, auto: COLORREF, note: Option<&str>) -> 
             WS_POPUP | WS_CLIPCHILDREN,
             x,
             y,
-            W,
-            H,
+            w,
+            h,
             HWND::default(),
             HMENU::default(),
             crate::instance(),
@@ -183,17 +185,17 @@ pub fn ask(title: &str, values: &Values, auto: COLORREF, note: Option<&str>) -> 
         )
         .ok()?;
 
-        let font = render::font(14, 400, "Segoe UI", 0);
+        let font = render::font(scale.px(14), 400, "Segoe UI", 0);
         let brush = CreateSolidBrush(render::rgb(44, 44, 52));
         let edit = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("EDIT"),
             w!(""),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(0x0080), // ES_AUTOHSCROLL
-            EDIT_BOX.0,
-            EDIT_BOX.1,
-            EDIT_BOX.2 - EDIT_BOX.0,
-            EDIT_BOX.3 - EDIT_BOX.1,
+            scale.px(EDIT_BOX.0),
+            scale.px(EDIT_BOX.1),
+            scale.px(EDIT_BOX.2 - EDIT_BOX.0),
+            scale.px(EDIT_BOX.3 - EDIT_BOX.1),
             win,
             HMENU(1 as *mut core::ffi::c_void),
             crate::instance(),
@@ -205,6 +207,7 @@ pub fn ask(title: &str, values: &Values, auto: COLORREF, note: Option<&str>) -> 
             edit,
             font,
             brush,
+            scale,
             title: title.to_string(),
             note: note.unwrap_or("").to_string(),
             opacity: values.opacity.clamp(MIN_OPACITY, MAX_OPACITY),
@@ -382,6 +385,13 @@ fn cursor_pos(hwnd: HWND) -> POINT {
     unsafe {
         let _ = GetCursorPos(&mut pt);
         let _ = ScreenToClient(hwnd, &mut pt);
+    }
+    // Hit tests are written in the dialog's logical coordinates; painting maps
+    // them to physical pixels.
+    if let Some(s) = state(hwnd) {
+        let k = s.scale.f(1.0);
+        pt.x = (pt.x as f32 / k).round() as i32;
+        pt.y = (pt.y as f32 / k).round() as i32;
     }
     pt
 }
@@ -565,17 +575,30 @@ fn paint(hwnd: HWND) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let dc = BeginPaint(hwnd, &mut ps);
-        let mut rc = RECT::default();
-        let _ = GetClientRect(hwnd, &mut rc);
+        let mut client = RECT::default();
+        let _ = GetClientRect(hwnd, &mut client);
 
         // Hover changes repaint the whole dialog, so compose the frame in an
         // off-screen bitmap and blit it once. Painting straight into the window
         // shows the background fill for a moment before the shapes land, and
         // that reads as flicker while the pointer moves.
         let mem = CreateCompatibleDC(dc);
-        let bmp = CreateCompatibleBitmap(dc, rc.right.max(1), rc.bottom.max(1));
+        let bmp = CreateCompatibleBitmap(dc, client.right.max(1), client.bottom.max(1));
         let old_bmp = SelectObject(mem, HGDIOBJ(bmp.0));
         let hdc = mem;
+
+        // The layout constants are 96-dpi units. Map the whole design space onto
+        // the physical client rect once, so every shape, radius and font scales
+        // with the display instead of each call site rounding separately.
+        let _ = SetMapMode(hdc, MM_ANISOTROPIC);
+        let _ = SetWindowExtEx(hdc, W, H, None);
+        let _ = SetViewportExtEx(hdc, client.right.max(1), client.bottom.max(1), None);
+        let rc = RECT {
+            left: 0,
+            top: 0,
+            right: W,
+            bottom: H,
+        };
 
         render::fill(hdc, &rc, render::rgb(32, 32, 38));
         edge(hdc, &rc, render::rgb(56, 56, 68));
@@ -758,7 +781,11 @@ fn paint(hwnd: HWND) {
         button(hdc, CANCEL, "Cancel", st.hover == Hit::Cancel, false);
         button(hdc, SAVE, "Save", st.hover == Hit::Save, true);
 
-        let _ = BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+        // Back to a 1:1 mapping so the blit copies the bitmap pixel for pixel.
+        let _ = SetMapMode(mem, MM_TEXT);
+        let _ = SetWindowExtEx(mem, 1, 1, None);
+        let _ = SetViewportExtEx(mem, 1, 1, None);
+        let _ = BitBlt(dc, 0, 0, client.right, client.bottom, mem, 0, 0, SRCCOPY);
         SelectObject(mem, old_bmp);
         let _ = DeleteObject(HGDIOBJ(bmp.0));
         let _ = DeleteDC(mem);
@@ -778,7 +805,7 @@ fn preview(
     let rc = rect(r);
     unsafe {
         let saved = SaveDC(hdc);
-        let radius = style.radius(rc.right - rc.left, rc.bottom - rc.top);
+        let radius = style.radius(rc.right - rc.left, rc.bottom - rc.top, Scale::ONE);
         if radius > 0 {
             let _ = BeginPath(hdc);
             let _ = RoundRect(
@@ -803,6 +830,7 @@ fn preview(
             false,
             false,
             Bar::Top,
+            Scale::ONE,
         );
         let _ = RestoreDC(hdc, saved);
     }

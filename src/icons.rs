@@ -1,4 +1,6 @@
-//! Shell icon extraction (48 px "extra large" icon, with a 32 px fallback).
+//! Shell icon extraction. The largest image list the shell exposes is used, so
+//! the panel can draw a crisp icon at any display scaling (DrawIconEx shrinks
+//! it to the cell's target size, which is `44 px` at 100 % and more above).
 
 use std::path::Path;
 
@@ -7,7 +9,7 @@ use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
     SHGetFileInfoW, SHGetImageList, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SYSICONINDEX,
-    SHIL_EXTRALARGE,
+    SHIL_EXTRALARGE, SHIL_JUMBO,
 };
 
 use crate::util;
@@ -25,9 +27,13 @@ pub fn for_path(path: &Path) -> isize {
             SHGFI_SYSICONINDEX,
         );
         if ok != 0 {
-            if let Ok(list) = SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32) {
-                if let Ok(hicon) = list.GetIcon(info.iIcon, ILD_TRANSPARENT.0 as u32) {
-                    return hicon.0 as isize;
+            // 256 px first: it is the only source large enough for a 150 % or
+            // 200 % display without visible resampling.
+            for size in [SHIL_JUMBO, SHIL_EXTRALARGE] {
+                if let Ok(list) = SHGetImageList::<IImageList>(size as i32) {
+                    if let Ok(hicon) = list.GetIcon(info.iIcon, ILD_TRANSPARENT.0 as u32) {
+                        return hicon.0 as isize;
+                    }
                 }
             }
         }

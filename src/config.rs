@@ -27,6 +27,11 @@
 //! each screen keeps its own dock stacks and free positions. The work area is
 //! that display's usable rectangle: taskbars and appbars are already removed.
 //!
+//! Layout lengths are authored at 96 dpi and multiplied by the display's
+//! effective DPI, so a tab keeps its physical size on a 100 % and a 150 % screen.
+//! `anchor` is stored in those same 96-dpi units, so a pinned tab keeps its
+//! relative place when scaling changes; `cols` is a count.
+//!
 //! `cols` is how many icons the open panel shows per row. Dragging the panel's
 //! outer edge rewrites it, so the grid keeps the width the user chose.
 //!
@@ -63,8 +68,9 @@ pub enum Edge {
     Top,
 }
 
-/// Free tab position, stored as an offset from the work-area top-left so that
-/// changes in monitor size or taskbar height keep the tab on screen.
+/// Free tab position, stored in 96-dpi units as an offset from the work-area
+/// top-left so that changes in monitor size, taskbar height or display scaling
+/// keep the tab where it belongs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Anchor {
     pub x: i32,
@@ -131,11 +137,12 @@ impl TabStyle {
         self
     }
 
-    /// Corner radius for a tab of this size, in pixels.
-    pub fn radius(&self, w: i32, h: i32) -> i32 {
+    /// Corner radius for a tab of this size, in pixels, on a display of the
+    /// given density.
+    pub fn radius(&self, w: i32, h: i32, scale: Scale) -> i32 {
         match self.shape {
             Shape::Square => 0,
-            Shape::Rounded => 10.min(w.min(h) / 2),
+            Shape::Rounded => scale.px(10).min(w.min(h) / 2),
             Shape::Pill => w.min(h) / 2,
         }
     }
@@ -180,6 +187,9 @@ pub struct Config {
     pub groups: Vec<GroupCfg>,
 }
 
+// Every length below is authored for a 96-dpi display (100 % scaling) and is
+// multiplied by the display's effective DPI at use time (`Scale::px`).
+
 pub const TAB_THICK: i32 = 38; // vertical tabs: width / horizontal tabs: height
 pub const TAB_LONG: i32 = 116; // vertical tabs: height / horizontal tabs: width
 pub const TAB_GAP: i32 = 10;
@@ -193,7 +203,7 @@ pub const DEFAULT_OPACITY: u8 = 75;
 pub const MIN_OPACITY: u8 = 30;
 pub const MAX_OPACITY: u8 = 100;
 
-/// Accepted tab-label font sizes, in pixels.
+/// Accepted tab-label font sizes, in 96-dpi pixels.
 pub const MIN_FONT: i32 = 9;
 pub const MAX_FONT: i32 = 18;
 
@@ -210,6 +220,73 @@ pub const PANEL_HEADER: i32 = 62;
 
 /// Width of the draggable band along a panel's vertical edge.
 pub const PANEL_GRIP: i32 = 8;
+
+/// Density of a display, relative to the 96-dpi layout above. Windows lets the
+/// user pick 100 % .. 500 %; silly values from an odd driver are clamped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scale {
+    dpi: u32,
+}
+
+impl Scale {
+    /// 100 % scaling: the numbers in this module are already pixels.
+    pub const ONE: Scale = Scale { dpi: 96 };
+
+    pub fn of_dpi(dpi: u32) -> Scale {
+        Scale {
+            dpi: dpi.clamp(72, 480),
+        }
+    }
+
+    /// A 96-dpi length in physical pixels on this display.
+    pub fn px(self, v: i32) -> i32 {
+        ((v as f32 * self.dpi as f32) / 96.0).round() as i32
+    }
+
+    /// Physical pixels back to the 96-dpi length that produced them. Used for
+    /// stored positions, which survive a scaling change.
+    pub fn unpx(self, v: i32) -> i32 {
+        ((v as f32 * 96.0) / self.dpi as f32).round() as i32
+    }
+
+    /// A 96-dpi floating-point length on this display.
+    pub fn f(self, v: f32) -> f32 {
+        v * self.dpi as f32 / 96.0
+    }
+}
+
+impl Default for Scale {
+    fn default() -> Self {
+        Scale::ONE
+    }
+}
+
+/// A display's usable rectangle plus its density: everything layout needs.
+#[derive(Clone, Copy, Debug)]
+pub struct Area {
+    pub rect: RECT,
+    pub scale: Scale,
+}
+
+impl Area {
+    pub fn new(rect: RECT, scale: Scale) -> Area {
+        Area { rect, scale }
+    }
+
+    /// Work area at 100 % scaling: the unit tests' display.
+    #[cfg(test)]
+    pub fn at96(rect: RECT) -> Area {
+        Area::new(rect, Scale::ONE)
+    }
+
+    pub fn w(self) -> i32 {
+        self.rect.right - self.rect.left
+    }
+
+    pub fn h(self) -> i32 {
+        self.rect.bottom - self.rect.top
+    }
+}
 
 impl Default for Config {
     fn default() -> Self {
@@ -385,6 +462,17 @@ pub struct Monitor {
     pub primary: bool,
 }
 
+impl Monitor {
+    pub fn scale(&self) -> Scale {
+        Scale::of_dpi(self.dpi)
+    }
+
+    /// What layout wants: the usable rectangle and the density together.
+    pub fn area(&self) -> Area {
+        Area::new(self.work, self.scale())
+    }
+}
+
 /// Enumerated on demand and cached: layout asks for a work area on every show,
 /// hover and drop step, but the display set only changes on `WM_DISPLAYCHANGE`.
 static MONITORS: OnceLock<Mutex<Vec<Monitor>>> = OnceLock::new();
@@ -480,9 +568,9 @@ pub fn monitor_named(name: Option<&str>) -> Monitor {
         .unwrap_or_else(system_monitor)
 }
 
-/// Usable rectangle of the display a group belongs to (`None` = primary).
-pub fn work_area_named(name: Option<&str>) -> RECT {
-    monitor_named(name).work
+/// Usable rectangle and DPI of the display a group belongs to.
+pub fn area_named(name: Option<&str>) -> Area {
+    monitor_named(name).area()
 }
 
 /// Display under a screen point; the nearest one when the point is between
@@ -574,62 +662,75 @@ pub fn is_vertical(edge: Edge) -> bool {
     matches!(edge, Edge::Right | Edge::Left)
 }
 
-/// Width and height of a tab handle in the given orientation.
-pub fn tab_size(vertical: bool) -> (i32, i32) {
+/// Width and height of a tab handle in the given orientation, on a display
+/// with the given density.
+pub fn tab_size(scale: Scale, vertical: bool) -> (i32, i32) {
+    let thick = scale.px(TAB_THICK);
+    let long = scale.px(TAB_LONG);
     if vertical {
-        (TAB_THICK, TAB_LONG)
+        (thick, long)
     } else {
-        (TAB_LONG, TAB_THICK)
+        (long, thick)
     }
 }
 
-/// True when a free tab at `a.x` (work-area offset) belongs against a vertical
-/// edge. The zone is measured with the long side, so a horizontal tab touching
-/// the edge counts as well.
-pub fn free_is_vertical(wa: RECT, a: Anchor) -> bool {
-    let width = wa.right - wa.left;
-    a.x <= EDGE_SNAP || a.x + TAB_LONG >= width - EDGE_SNAP
+/// True when a free tab at `a.x` (96-dpi work-area offset) belongs against a
+/// vertical edge. The zone is measured with the long side, so a horizontal tab
+/// touching the edge counts as well.
+pub fn free_is_vertical(area: Area, a: Anchor) -> bool {
+    let snap = area.scale.px(EDGE_SNAP);
+    let long = area.scale.px(TAB_LONG);
+    let x = area.scale.px(a.x);
+    x <= snap || x + long >= area.w() - snap
 }
 
 /// Screen rect of the tab handle for `slot` on `edge`, on the display whose
-/// usable rectangle is `wa`.
-pub fn tab_rect(wa: RECT, edge: Edge, slot: usize) -> RECT {
-    let i = slot as i32;
+/// usable rectangle and density are `area`.
+pub fn tab_rect(area: Area, edge: Edge, slot: usize) -> RECT {
+    let wa = area.rect;
+    let thick = area.scale.px(TAB_THICK);
+    let long = area.scale.px(TAB_LONG);
+    let gap = area.scale.px(TAB_GAP);
+    let start = area.scale.px(TAB_START);
+    let offset = start + slot as i32 * (long + gap);
     match edge {
         Edge::Right => RECT {
-            left: wa.right - TAB_THICK,
-            top: wa.top + TAB_START + i * (TAB_LONG + TAB_GAP),
+            left: wa.right - thick,
+            top: wa.top + offset,
             right: wa.right,
-            bottom: wa.top + TAB_START + i * (TAB_LONG + TAB_GAP) + TAB_LONG,
+            bottom: wa.top + offset + long,
         },
         Edge::Left => RECT {
             left: wa.left,
-            top: wa.top + TAB_START + i * (TAB_LONG + TAB_GAP),
-            right: wa.left + TAB_THICK,
-            bottom: wa.top + TAB_START + i * (TAB_LONG + TAB_GAP) + TAB_LONG,
+            top: wa.top + offset,
+            right: wa.left + thick,
+            bottom: wa.top + offset + long,
         },
         Edge::Bottom => RECT {
-            left: wa.left + TAB_START + i * (TAB_LONG + TAB_GAP),
-            top: wa.bottom - TAB_THICK,
-            right: wa.left + TAB_START + i * (TAB_LONG + TAB_GAP) + TAB_LONG,
+            left: wa.left + offset,
+            top: wa.bottom - thick,
+            right: wa.left + offset + long,
             bottom: wa.bottom,
         },
         Edge::Top => RECT {
-            left: wa.left + TAB_START + i * (TAB_LONG + TAB_GAP),
+            left: wa.left + offset,
             top: wa.top,
-            right: wa.left + TAB_START + i * (TAB_LONG + TAB_GAP) + TAB_LONG,
-            bottom: wa.top + TAB_THICK,
+            right: wa.left + offset + long,
+            bottom: wa.top + thick,
         },
     }
 }
 
 /// Screen rect of a freely anchored tab, clamped to the display's work area.
-pub fn anchored_rect(wa: RECT, a: Anchor) -> RECT {
-    let (w, h) = tab_size(free_is_vertical(wa, a));
+pub fn anchored_rect(area: Area, a: Anchor) -> RECT {
+    let wa = area.rect;
+    let (w, h) = tab_size(area.scale, free_is_vertical(area, a));
+    let x = wa.left + area.scale.px(a.x);
+    let y = wa.top + area.scale.px(a.y);
     let max_x = (wa.right - w).max(wa.left);
     let max_y = (wa.bottom - h).max(wa.top);
-    let x = (wa.left + a.x).clamp(wa.left, max_x);
-    let y = (wa.top + a.y).clamp(wa.top, max_y);
+    let x = x.clamp(wa.left, max_x);
+    let y = y.clamp(wa.top, max_y);
     RECT {
         left: x,
         top: y,
@@ -638,55 +739,61 @@ pub fn anchored_rect(wa: RECT, a: Anchor) -> RECT {
     }
 }
 
-/// Anchor for a tab dropped as screen rect `r` on the display whose work area
-/// is `wa`.
+/// Anchor for a tab dropped as screen rect `r` on the display `area`.
 ///
 /// A drop against the left or right work-area edge snaps flush and becomes
 /// vertical; anywhere else the tab stays horizontal where it was dropped.
 /// Pure arithmetic on the final mouse position: nothing is polled.
-pub fn drop_anchor(wa: RECT, r: RECT) -> Anchor {
-    let width = wa.right - wa.left;
-    let height = wa.bottom - wa.top;
-    let mut x = r.left - wa.left;
-    let y = r.top - wa.top;
+pub fn drop_anchor(area: Area, r: RECT) -> Anchor {
+    let width = area.w();
+    let height = area.h();
+    let snap = area.scale.px(EDGE_SNAP);
+    let long = area.scale.px(TAB_LONG);
+    let thick = area.scale.px(TAB_THICK);
+    let mut x = r.left - area.rect.left;
+    let y = r.top - area.rect.top;
 
-    let vertical = x <= EDGE_SNAP || x + TAB_LONG >= width - EDGE_SNAP;
+    let vertical = x <= snap || x + long >= width - snap;
     if vertical {
-        x = if x <= EDGE_SNAP { 0 } else { width - TAB_THICK };
+        x = if x <= snap { 0 } else { width - thick };
     }
 
-    let (w, h) = tab_size(vertical);
+    let (w, h) = tab_size(area.scale, vertical);
+    let max_x = (width - w).max(0);
+    let max_y = (height - h).max(0);
     Anchor {
-        x: x.clamp(0, (width - w).max(0)),
-        y: y.clamp(0, (height - h).max(0)),
+        x: area.scale.unpx(x.clamp(0, max_x)),
+        y: area.scale.unpx(y.clamp(0, max_y)),
     }
 }
 
 /// Keep a rect inside the given work area, moving it as little as possible.
-pub fn clamp_rect(wa: RECT, mut r: RECT) -> RECT {
-    if r.right - r.left > wa.right - wa.left {
-        r.right = r.left + (wa.right - wa.left);
+pub fn clamp_rect(area: Area, mut r: RECT) -> RECT {
+    let wa = area.rect;
+    let margin = area.scale.px(4);
+    if r.right - r.left > area.w() {
+        r.right = r.left + area.w();
     }
-    if r.bottom - r.top > wa.bottom - wa.top {
-        r.bottom = r.top + (wa.bottom - wa.top);
+    if r.bottom - r.top > area.h() {
+        r.bottom = r.top + area.h();
     }
-    if r.left < wa.left + 4 {
-        let d = wa.left + 4 - r.left;
+    if r.left < wa.left + margin {
+        let d = wa.left + margin - r.left;
         r.left += d;
         r.right += d;
     }
-    if r.right > wa.right - 4 {
-        let d = r.right - (wa.right - 4);
+    if r.right > wa.right - margin {
+        let d = r.right - (wa.right - margin);
         r.left -= d;
         r.right -= d;
     }
-    if r.top < wa.top + 4 {
-        let d = wa.top + 4 - r.top;
+    if r.top < wa.top + margin {
+        let d = wa.top + margin - r.top;
         r.top += d;
         r.bottom += d;
     }
-    if r.bottom > wa.bottom - 4 {
-        let d = r.bottom - (wa.bottom - 4);
+    if r.bottom > wa.bottom - margin {
+        let d = r.bottom - (wa.bottom - margin);
         r.top -= d;
         r.bottom -= d;
     }
@@ -694,37 +801,45 @@ pub fn clamp_rect(wa: RECT, mut r: RECT) -> RECT {
 }
 
 /// Widest grid that still fits the given work area.
-pub fn max_cols(wa: RECT) -> i32 {
-    let usable = (wa.right - wa.left) - PANEL_PAD * 2 - 16;
-    (usable / CELL_W).clamp(MIN_COLS, MAX_COLS)
+pub fn max_cols(area: Area) -> i32 {
+    let pad = area.scale.px(PANEL_PAD);
+    let cell = area.scale.px(CELL_W).max(1);
+    let usable = area.w() - pad * 2 - area.scale.px(16);
+    (usable / cell).clamp(MIN_COLS, MAX_COLS)
 }
 
-pub fn clamp_cols(wa: RECT, cols: i32) -> i32 {
-    cols.clamp(MIN_COLS, max_cols(wa))
+pub fn clamp_cols(area: Area, cols: i32) -> i32 {
+    cols.clamp(MIN_COLS, max_cols(area))
 }
 
 /// Column count that best matches a panel width, so a drag snaps to cells.
-pub fn cols_for_width(wa: RECT, width: i32) -> i32 {
-    let cells = (width - PANEL_PAD * 2).max(0);
-    clamp_cols(wa, (cells + CELL_W / 2) / CELL_W)
+pub fn cols_for_width(area: Area, width: i32) -> i32 {
+    let pad = area.scale.px(PANEL_PAD);
+    let cell = area.scale.px(CELL_W).max(1);
+    let cells = (width - pad * 2).max(0);
+    clamp_cols(area, (cells + cell / 2) / cell)
 }
 
-pub fn panel_width(wa: RECT, cols: i32) -> i32 {
-    clamp_cols(wa, cols) * CELL_W + PANEL_PAD * 2
+pub fn panel_width(area: Area, cols: i32) -> i32 {
+    clamp_cols(area, cols) * area.scale.px(CELL_W) + area.scale.px(PANEL_PAD) * 2
 }
 
-pub fn panel_size(wa: RECT, items: usize, cols: i32) -> (i32, i32) {
-    let cols = clamp_cols(wa, cols);
+pub fn panel_size(area: Area, items: usize, cols: i32) -> (i32, i32) {
+    let cols = clamp_cols(area, cols);
+    let header = area.scale.px(PANEL_HEADER);
+    let cell_h = area.scale.px(CELL_H);
+    let pad = area.scale.px(PANEL_PAD);
     let rows = ((items.max(1) as i32) + cols - 1) / cols;
-    let w = panel_width(wa, cols);
-    let h = (PANEL_HEADER + rows * CELL_H + PANEL_PAD)
-        .min(wa.bottom - wa.top - 90)
-        .max(PANEL_HEADER + CELL_H + PANEL_PAD);
+    let w = panel_width(area, cols);
+    let h = (header + rows * cell_h + pad)
+        .min(area.h() - area.scale.px(90))
+        .max(header + cell_h + pad);
     (w, h)
 }
 
 /// Panel next to a free tab: it opens towards the side with more room.
-pub fn panel_rect_free(wa: RECT, tab: RECT, size: (i32, i32)) -> RECT {
+pub fn panel_rect_free(area: Area, tab: RECT, size: (i32, i32)) -> RECT {
+    let wa = area.rect;
     let (w, h) = size;
     let cx = (tab.left + tab.right) / 2;
     let cy = (tab.top + tab.bottom) / 2;
@@ -732,24 +847,26 @@ pub fn panel_rect_free(wa: RECT, tab: RECT, size: (i32, i32)) -> RECT {
     let room_right = wa.right - cx;
     let room_top = cy - wa.top;
     let room_bottom = wa.bottom - cy;
+    let gap = area.scale.px(8);
+    let drop = area.scale.px(24);
 
-    let r = if room_left.max(room_right) >= w + 12 {
+    let r = if room_left.max(room_right) >= w + area.scale.px(12) {
         let left = if room_left >= room_right {
-            tab.left - w - 8
+            tab.left - w - gap
         } else {
-            tab.right + 8
+            tab.right + gap
         };
         RECT {
             left,
-            top: tab.top - 24,
+            top: tab.top - drop,
             right: left + w,
-            bottom: tab.top - 24 + h,
+            bottom: tab.top - drop + h,
         }
     } else {
         let top = if room_bottom >= room_top {
-            tab.bottom + 8
+            tab.bottom + gap
         } else {
-            tab.top - h - 8
+            tab.top - h - gap
         };
         let left = tab.left - (w - (tab.right - tab.left)) / 2;
         RECT {
@@ -759,39 +876,42 @@ pub fn panel_rect_free(wa: RECT, tab: RECT, size: (i32, i32)) -> RECT {
             bottom: top + h,
         }
     };
-    clamp_rect(wa, r)
+    clamp_rect(area, r)
 }
 
 /// Panel sits next to its tab, clamped inside the display's work area.
-pub fn panel_rect(wa: RECT, edge: Edge, tab: RECT, size: (i32, i32)) -> RECT {
+pub fn panel_rect(area: Area, edge: Edge, tab: RECT, size: (i32, i32)) -> RECT {
     let (w, h) = size;
+    let gap = area.scale.px(8);
+    let drop = area.scale.px(24);
+    let long = area.scale.px(TAB_LONG);
     let r = match edge {
         Edge::Right => RECT {
-            left: tab.left - w - 8,
-            top: tab.top - 24,
-            right: tab.left - 8,
-            bottom: tab.top - 24 + h,
+            left: tab.left - w - gap,
+            top: tab.top - drop,
+            right: tab.left - gap,
+            bottom: tab.top - drop + h,
         },
         Edge::Left => RECT {
-            left: tab.right + 8,
-            top: tab.top - 24,
-            right: tab.right + 8 + w,
-            bottom: tab.top - 24 + h,
+            left: tab.right + gap,
+            top: tab.top - drop,
+            right: tab.right + gap + w,
+            bottom: tab.top - drop + h,
         },
         Edge::Bottom => RECT {
-            left: tab.left - w / 2 + TAB_LONG / 2,
-            top: tab.top - h - 8,
-            right: tab.left - w / 2 + TAB_LONG / 2 + w,
-            bottom: tab.top - 8,
+            left: tab.left - w / 2 + long / 2,
+            top: tab.top - h - gap,
+            right: tab.left - w / 2 + long / 2 + w,
+            bottom: tab.top - gap,
         },
         Edge::Top => RECT {
-            left: tab.left - w / 2 + TAB_LONG / 2,
-            top: tab.bottom + 8,
-            right: tab.left - w / 2 + TAB_LONG / 2 + w,
-            bottom: tab.bottom + 8 + h,
+            left: tab.left - w / 2 + long / 2,
+            top: tab.bottom + gap,
+            right: tab.left - w / 2 + long / 2 + w,
+            bottom: tab.bottom + gap + h,
         },
     };
-    clamp_rect(wa, r)
+    clamp_rect(area, r)
 }
 
 #[cfg(test)]
@@ -799,38 +919,42 @@ mod tests {
     use super::*;
 
     /// The primary display's work area in the tests: 1920 x 1040, so a 40 px
-    /// taskbar, which is the common case.
-    fn primary() -> RECT {
-        RECT {
+    /// taskbar, at 100 % scaling.
+    fn primary() -> Area {
+        Area::at96(RECT {
             left: 0,
             top: 0,
             right: 1920,
             bottom: 1040,
-        }
+        })
     }
 
     /// A second display to the right, taller and with its own taskbar.
-    fn secondary() -> RECT {
-        RECT {
+    fn secondary() -> Area {
+        Area::at96(RECT {
             left: 1920,
             top: 0,
             right: 3840,
             bottom: 1080,
-        }
+        })
+    }
+
+    fn px(v: i32) -> i32 {
+        Scale::ONE.px(v)
     }
 
     #[test]
     fn docked_tabs_stack_on_their_own_display() {
         let a = tab_rect(primary(), Edge::Right, 0);
-        assert_eq!(a.left, 1920 - TAB_THICK);
-        assert_eq!(a.top, TAB_START);
+        assert_eq!(a.left, 1920 - px(TAB_THICK));
+        assert_eq!(a.top, px(TAB_START));
 
         let b = tab_rect(primary(), Edge::Right, 1);
-        assert_eq!(b.top, TAB_START + TAB_LONG + TAB_GAP);
+        assert_eq!(b.top, px(TAB_START) + px(TAB_LONG) + px(TAB_GAP));
 
         let c = tab_rect(secondary(), Edge::Right, 0);
-        assert_eq!(c.left, 3840 - TAB_THICK);
-        assert_eq!(c.top, TAB_START);
+        assert_eq!(c.left, 3840 - px(TAB_THICK));
+        assert_eq!(c.top, px(TAB_START));
     }
 
     #[test]
@@ -848,16 +972,16 @@ mod tests {
         let left = RECT {
             left: 20,
             top: 200,
-            right: 136,
-            bottom: 238,
+            right: 20 + px(TAB_LONG),
+            bottom: 200 + px(TAB_THICK),
         };
         assert_eq!(drop_anchor(primary(), left), Anchor { x: 0, y: 200 });
 
         let middle = RECT {
             left: 800,
             top: 300,
-            right: 916,
-            bottom: 338,
+            right: 800 + px(TAB_LONG),
+            bottom: 300 + px(TAB_THICK),
         };
         assert_eq!(drop_anchor(primary(), middle), Anchor { x: 800, y: 300 });
 
@@ -865,8 +989,8 @@ mod tests {
         let second = RECT {
             left: 1930,
             top: 100,
-            right: 2046,
-            bottom: 138,
+            right: 1930 + px(TAB_LONG),
+            bottom: 100 + px(TAB_THICK),
         };
         assert_eq!(drop_anchor(secondary(), second), Anchor { x: 0, y: 100 });
     }
@@ -877,7 +1001,7 @@ mod tests {
         assert!(free_is_vertical(
             primary(),
             Anchor {
-                x: 1920 - TAB_THICK,
+                x: 1920 - px(TAB_THICK),
                 y: 400
             }
         ));
@@ -892,5 +1016,31 @@ mod tests {
         assert!(r.right <= 3840);
         assert!(r.top >= 0);
         assert!(r.bottom <= 1080);
+    }
+
+    #[test]
+    fn layout_follows_the_display_dpi() {
+        // 150 %: the same logical tab is 1.5x larger and starts 1.5x lower.
+        let area = Area::new(primary().rect, Scale::of_dpi(144));
+        let r = tab_rect(area, Edge::Right, 0);
+        assert_eq!(r.right - r.left, 57); // 38 * 1.5
+        assert_eq!(r.bottom - r.top, 174); // 116 * 1.5
+        assert_eq!(r.top, 144); // 96 * 1.5
+        assert_eq!(r.right, 1920);
+        assert_eq!(panel_width(area, 4), 4 * 126 + 48); // cells and padding scale
+        assert_eq!(max_cols(area), MAX_COLS); // 1920 px fits the full 12-column cap
+
+        // Anchors are stored at 96 dpi too, so they land at the same relative
+        // place and survive a change of scaling.
+        let free = anchored_rect(area, Anchor { x: 800, y: 200 });
+        assert_eq!((free.left, free.top), (1200, 300));
+        assert_eq!((free.right - free.left, free.bottom - free.top), (174, 57));
+        let dropped = RECT {
+            left: 1200,
+            top: 300,
+            right: 1200 + 174,
+            bottom: 300 + 57,
+        };
+        assert_eq!(drop_anchor(area, dropped), Anchor { x: 800, y: 200 });
     }
 }

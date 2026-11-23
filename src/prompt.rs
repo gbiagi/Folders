@@ -12,10 +12,9 @@ use std::mem::transmute;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW, InvalidateRect,
-    MonitorFromPoint, ScreenToClient, SetBkColor, SetTextColor, DT_CENTER, DT_END_ELLIPSIS,
-    DT_SINGLELINE, DT_WORDBREAK, HBRUSH, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    PAINTSTRUCT,
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, InvalidateRect, ScreenToClient,
+    SetBkColor, SetMapMode, SetTextColor, SetViewportExtEx, SetWindowExtEx, DT_CENTER,
+    DT_END_ELLIPSIS, DT_SINGLELINE, DT_WORDBREAK, HBRUSH, HDC, HFONT, MM_ANISOTROPIC, PAINTSTRUCT,
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -31,6 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 
+use crate::config::Scale;
 use crate::render::{self, with_font};
 
 const W: i32 = 430;
@@ -61,6 +61,8 @@ struct Dialog {
     edit: HWND,
     font: HFONT,
     brush: HBRUSH,
+    /// Density of the display the dialog opened on; the layout is logical.
+    scale: Scale,
     title: String,
     /// Hint line for the text prompt; the consequence text for a confirmation.
     body: String,
@@ -129,15 +131,12 @@ fn open(
         // Centre on the monitor the cursor is on.
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
-        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let _ = GetMonitorInfoW(mon, &mut mi);
-        let wa = mi.rcWork;
-        let x = wa.left + (wa.right - wa.left - W) / 2;
-        let y = wa.top + (wa.bottom - wa.top - height) / 2;
+        let mon = crate::config::monitor_at(pt);
+        let wa = mon.work;
+        let scale = mon.scale();
+        let (w, h) = (scale.px(W), scale.px(height));
+        let x = wa.left + (wa.right - wa.left - w) / 2;
+        let y = wa.top + (wa.bottom - wa.top - h) / 2;
 
         let win = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -146,8 +145,8 @@ fn open(
             WS_POPUP,
             x,
             y,
-            W,
-            height,
+            w,
+            h,
             HWND::default(),
             HMENU::default(),
             crate::instance(),
@@ -155,7 +154,7 @@ fn open(
         )
         .ok()?;
 
-        let font = render::font(14, 400, "Segoe UI", 0);
+        let font = render::font(scale.px(14), 400, "Segoe UI", 0);
         let brush = CreateSolidBrush(render::rgb(44, 44, 52));
 
         let mut edit = HWND::default();
@@ -165,10 +164,10 @@ fn open(
                 w!("EDIT"),
                 w!(""),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(0x0080), // ES_AUTOHSCROLL
-                30,
-                58,
-                W - 60,
-                EDIT_H,
+                scale.px(30),
+                scale.px(58),
+                scale.px(W - 60),
+                scale.px(EDIT_H),
                 win,
                 HMENU(1 as *mut core::ffi::c_void),
                 crate::instance(),
@@ -181,6 +180,7 @@ fn open(
             edit,
             font,
             brush,
+            scale,
             title: title.to_string(),
             body: body.to_string(),
             action: action.to_string(),
@@ -288,12 +288,12 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             if let Some(s) = state(hwnd) {
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
-                let mut rc = RECT::default();
-                let _ = GetClientRect(hwnd, &mut rc);
                 let _ = ScreenToClient(hwnd, &mut pt);
-                let hover = if in_rect(&pt, action_rect(rc.bottom)) {
+                to_logical(&mut pt, s.scale);
+                let h = logical_height(hwnd, s.scale);
+                let hover = if in_rect(&pt, action_rect(h)) {
                     2
-                } else if !s.single && in_rect(&pt, cancel_rect(rc.bottom)) {
+                } else if !s.single && in_rect(&pt, cancel_rect(h)) {
                     1
                 } else {
                     0
@@ -320,11 +320,11 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
                 let _ = ScreenToClient(hwnd, &mut pt);
-                let mut rc = RECT::default();
-                let _ = GetClientRect(hwnd, &mut rc);
-                if in_rect(&pt, action_rect(rc.bottom)) {
+                to_logical(&mut pt, s.scale);
+                let h = logical_height(hwnd, s.scale);
+                if in_rect(&pt, action_rect(h)) {
                     finish(hwnd, 2);
-                } else if !s.single && in_rect(&pt, cancel_rect(rc.bottom)) {
+                } else if !s.single && in_rect(&pt, cancel_rect(h)) {
                     finish(hwnd, 1);
                 } else {
                     let _ = SetFocus(if s.edit.is_invalid() { hwnd } else { s.edit });
@@ -374,6 +374,21 @@ fn in_rect(p: &POINT, r: (i32, i32, i32, i32)) -> bool {
     p.x >= r.0 && p.x < r.2 && p.y >= r.1 && p.y < r.3
 }
 
+/// Client coordinates to the dialog's logical (96-dpi) layout units.
+fn to_logical(p: &mut POINT, scale: Scale) {
+    let k = scale.f(1.0);
+    p.x = (p.x as f32 / k).round() as i32;
+    p.y = (p.y as f32 / k).round() as i32;
+}
+
+fn logical_height(hwnd: HWND, scale: Scale) -> i32 {
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut rc);
+    }
+    (rc.bottom as f32 / scale.f(1.0)).round() as i32
+}
+
 fn track_leave(hwnd: HWND) {
     let mut t = TRACKMOUSEEVENT {
         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -394,8 +409,18 @@ fn paint(hwnd: HWND) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
-        let mut rc = RECT::default();
-        let _ = GetClientRect(hwnd, &mut rc);
+        let mut client = RECT::default();
+        let _ = GetClientRect(hwnd, &mut client);
+        let logical_h = (client.bottom as f32 / st.scale.f(1.0)).round() as i32;
+        let _ = SetMapMode(hdc, MM_ANISOTROPIC);
+        let _ = SetWindowExtEx(hdc, W, logical_h, None);
+        let _ = SetViewportExtEx(hdc, client.right.max(1), client.bottom.max(1), None);
+        let rc = RECT {
+            left: 0,
+            top: 0,
+            right: W,
+            bottom: logical_h,
+        };
 
         render::fill(hdc, &rc, render::rgb(32, 32, 38));
         edge(hdc, &rc, render::rgb(56, 56, 68));

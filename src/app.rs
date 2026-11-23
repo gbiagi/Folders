@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN,
 };
 
-use crate::config::{self, Anchor, Config, Edge, CELL_H, CELL_W, PANEL_HEADER, PANEL_PAD};
+use crate::config::{self, Anchor, Config, Edge};
 use crate::groups::{self, Item};
 use crate::{desktop, drop, icons, panel, render, shell, tab};
 
@@ -50,20 +50,30 @@ impl Group {
         config::monitor_named(self.monitor.as_deref())
     }
 
+    /// Usable rectangle and density of that display.
+    pub fn area(&self) -> config::Area {
+        self.display().area()
+    }
+
+    /// Shorthand for every painter and hit test that sizes itself.
+    pub fn scale(&self) -> config::Scale {
+        self.display().scale()
+    }
+
     pub fn tab_rect(&self) -> RECT {
-        let wa = config::work_area_named(self.monitor.as_deref());
+        let area = self.area();
         match self.anchor {
-            Some(a) => config::anchored_rect(wa, a),
-            None => config::tab_rect(wa, self.edge, self.slot),
+            Some(a) => config::anchored_rect(area, a),
+            None => config::tab_rect(area, self.edge, self.slot),
         }
     }
 
     /// Docked tabs follow their edge; free tabs are horizontal unless they sit
     /// against the left or right screen edge.
     pub fn vertical(&self) -> bool {
-        let wa = config::work_area_named(self.monitor.as_deref());
+        let area = self.area();
         match self.anchor {
-            Some(a) => config::free_is_vertical(wa, a),
+            Some(a) => config::free_is_vertical(area, a),
             None => config::is_vertical(self.edge),
         }
     }
@@ -151,7 +161,7 @@ impl App {
         let mut groups = Vec::new();
         for g in &cfg.groups {
             let dir = cfg.root_path().join(&g.folder);
-            let wa = config::work_area_named(g.monitor.as_deref());
+            let area = config::area_named(g.monitor.as_deref());
             groups.push(Group {
                 name: g.folder.clone(),
                 dir,
@@ -165,7 +175,7 @@ impl App {
                     .clamp(config::MIN_OPACITY, config::MAX_OPACITY),
                 color: g.color.as_deref().and_then(config::parse_hex),
                 style: g.style.clone().normalized(),
-                cols: config::clamp_cols(wa, g.cols.unwrap_or(config::DEFAULT_COLS)),
+                cols: config::clamp_cols(area, g.cols.unwrap_or(config::DEFAULT_COLS)),
                 tab: HWND::default(),
                 panel: HWND::default(),
                 items: Vec::new(),
@@ -269,13 +279,13 @@ impl App {
     /// Standard rect for this group's panel at a given column count.
     fn panel_target(&self, idx: usize, cols: i32) -> RECT {
         let g = &self.groups[idx];
-        let wa = g.display().work;
+        let area = g.area();
         let tab = g.tab_rect();
-        let size = config::panel_size(wa, g.items.len(), cols);
+        let size = config::panel_size(area, g.items.len(), cols);
         if g.anchor.is_some() {
-            config::panel_rect_free(wa, tab, size)
+            config::panel_rect_free(area, tab, size)
         } else {
-            config::panel_rect(wa, g.edge, tab, size)
+            config::panel_rect(area, g.edge, tab, size)
         }
     }
 
@@ -292,7 +302,8 @@ impl App {
             return;
         }
         let rect = self.panel_target(idx, self.groups[idx].cols);
-        desktop::place(h, rect, 16);
+        let radius = self.groups[idx].scale().px(16);
+        desktop::place(h, rect, radius);
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(h, None, false);
         }
@@ -493,11 +504,12 @@ impl App {
         let over_tab = point_in(tabr, pt);
         // The grip runs along the panel's outer edge, so a release snaps the
         // edge exactly onto the cursor. Accept that border as "inside".
+        let margin = self.groups[idx].scale().px(config::PANEL_GRIP);
         let mut pr = window_rect(h);
-        pr.left -= config::PANEL_GRIP;
-        pr.top -= config::PANEL_GRIP;
-        pr.right += config::PANEL_GRIP;
-        pr.bottom += config::PANEL_GRIP;
+        pr.left -= margin;
+        pr.top -= margin;
+        pr.right += margin;
+        pr.bottom += margin;
         let over_panel = point_in(pr, pt);
         if !over_tab && !over_panel {
             self.hide(idx);
@@ -507,12 +519,19 @@ impl App {
     /// Item under a point in panel client coordinates.
     pub fn item_at(&self, idx: usize, x: i32, y: i32) -> Option<usize> {
         let g = self.groups.get(idx)?;
-        let cols = g.cols.max(1);
-        if y < PANEL_HEADER || x < PANEL_PAD {
+        let s = g.scale();
+        let (pad, header, cell_w, cell_h) = (
+            s.px(config::PANEL_PAD),
+            s.px(config::PANEL_HEADER),
+            s.px(config::CELL_W).max(1),
+            s.px(config::CELL_H).max(1),
+        );
+        let cols = config::clamp_cols(g.area(), g.cols).max(1);
+        if y < header || x < pad {
             return None;
         }
-        let col = (x - PANEL_PAD) / CELL_W;
-        let row = (y - PANEL_HEADER) / CELL_H;
+        let col = (x - pad) / cell_w;
+        let row = (y - header) / cell_h;
         if col < 0 || col >= cols || row < 0 {
             return None;
         }
@@ -551,7 +570,8 @@ impl App {
         let pc = (r.left + r.right) / 2;
         let t = g.tab_rect();
         let tc = (t.left + t.right) / 2;
-        if pc < tc - 24 {
+        let near = g.scale().px(24);
+        if pc < tc - near {
             (true, false)
         } else if pc > tc + 24 {
             (false, true)
@@ -570,12 +590,15 @@ impl App {
         if r.right <= r.left {
             return false;
         }
+        let s = g.scale();
         // The window is rounded, so the corners are not part of the grip.
-        if y < r.top + 14 || y > r.bottom - 14 {
+        let corner = s.px(14);
+        if y < r.top + corner || y > r.bottom - corner {
             return false;
         }
+        let grip = s.px(config::PANEL_GRIP);
         let (left, right) = self.grip_edges(idx);
-        (left && x <= r.left + config::PANEL_GRIP) || (right && x >= r.right - config::PANEL_GRIP)
+        (left && x <= r.left + grip) || (right && x >= r.right - grip)
     }
 
     /// Start dragging a panel edge. Returns false when `x` is not on a grip.
@@ -589,13 +612,14 @@ impl App {
         }
         let (left, right) = self.grip_edges(idx);
         let center = (r.left + r.right) / 2;
-        let (origin, dir, centered) = if left && x <= r.left + config::PANEL_GRIP {
+        let grip = self.groups[idx].scale().px(config::PANEL_GRIP);
+        let (origin, dir, centered) = if left && x <= r.left + grip {
             if right {
                 (center, 0, true)
             } else {
                 (r.right, -1, false)
             }
-        } else if right && x >= r.right - config::PANEL_GRIP {
+        } else if right && x >= r.right - grip {
             if left {
                 (center, 0, true)
             } else {
@@ -634,8 +658,8 @@ impl App {
             let _ = GetCursorPos(&mut pt);
         }
         let dist = (pt.x - origin).abs();
-        let wa = self.groups[idx].display().work;
-        let cols = config::cols_for_width(wa, if centered { dist * 2 } else { dist });
+        let area = self.groups[idx].area();
+        let cols = config::cols_for_width(area, if centered { dist * 2 } else { dist });
         if cols == self.groups[idx].cols {
             return;
         }
@@ -653,8 +677,9 @@ impl App {
             r.left = origin;
             r.right = origin + w;
         }
-        let r = config::clamp_rect(wa, r);
-        desktop::place(self.groups[idx].panel, r, 16);
+        let r = config::clamp_rect(area, r);
+        let radius = self.groups[idx].scale().px(16);
+        desktop::place(self.groups[idx].panel, r, radius);
         unsafe {
             let _ =
                 windows::Win32::Graphics::Gdi::InvalidateRect(self.groups[idx].panel, None, false);
@@ -1060,7 +1085,7 @@ impl App {
         if !moved {
             return;
         }
-        let (w, h) = config::tab_size(self.groups[idx].vertical());
+        let (w, h) = config::tab_size(self.groups[idx].scale(), self.groups[idx].vertical());
         let rect = RECT {
             left: pt.x - grab.x,
             top: pt.y - grab.y,
@@ -1068,7 +1093,11 @@ impl App {
             bottom: pt.y - grab.y + h,
         };
         desktop::place(self.groups[idx].tab, rect, 0);
-        tab::apply_shape(self.groups[idx].tab, &self.groups[idx].style);
+        tab::apply_shape(
+            self.groups[idx].tab,
+            &self.groups[idx].style,
+            self.groups[idx].scale(),
+        );
     }
 
     /// Finish a drag; true when the tab actually moved.
@@ -1082,9 +1111,10 @@ impl App {
         }
         let r = window_rect(self.groups[d.idx].tab);
         let mon = config::monitor_for_rect(r);
-        let a = config::drop_anchor(mon.work, r);
+        let area = mon.area();
+        let a = config::drop_anchor(area, r);
         let name = self.groups[d.idx].name.clone();
-        let vertical = config::free_is_vertical(mon.work, a);
+        let vertical = config::free_is_vertical(area, a);
         self.place_free(d.idx, a, config::monitor_choice(&mon));
         crate::log!(
             "group {name} free at {},{}{} on {}",

@@ -52,8 +52,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_C
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, LoadCursorW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HMENU,
-    IDC_ARROW, MSG, SPI_SETWORKAREA, SW_HIDE, WM_DISPLAYCHANGE, WM_HOTKEY, WM_SETTINGCHANGE,
-    WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    IDC_ARROW, MSG, SPI_SETWORKAREA, SW_HIDE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::app::App;
@@ -107,6 +107,12 @@ unsafe extern "system" fn hotkey_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_DISPLAYCHANGE => {
             // Monitors changed: re-read their work areas and re-place everything.
+            let _ = app::try_with(|a| a.reflow());
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            // Settings > Scale changed the density of a display: the cached
+            // work areas are fine, but every metric grows or shrinks.
             let _ = app::try_with(|a| a.reflow());
             LRESULT(0)
         }
@@ -184,6 +190,27 @@ fn main() {
         app.host = host.parent;
         app::init(app);
         app::create_tabs();
+
+        if std::env::var("FOLDERS_DEBUG").is_ok() {
+            // Concrete rects make a "my tab is on the wrong screen" report easy
+            // to check, and confirm the DPI scale each window was laid out with.
+            let _ = app::try_with(|a| {
+                for (i, g) in a.groups.iter().enumerate() {
+                    let d = g.display();
+                    crate::log!(
+                        "group {i:<2} {:<16} {:?} on {} @ {} dpi",
+                        g.name,
+                        g.tab_rect(),
+                        if d.primary {
+                            "primary"
+                        } else {
+                            d.device.as_str()
+                        },
+                        d.dpi
+                    );
+                }
+            });
+        }
 
         TASKBAR_CREATED.store(
             RegisterWindowMessageW(w!("TaskbarCreated")),

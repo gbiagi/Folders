@@ -18,12 +18,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetClientRect, GetWindowLongPtrW, SetLayeredWindowAttributes,
     SetWindowLongPtrW, ShowWindow, GWLP_USERDATA, HMENU, LWA_ALPHA, SW_SHOWNOACTIVATE,
-    WM_CAPTURECHANGED, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_PAINT, WM_RBUTTONUP, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED, WM_DPICHANGED_AFTERPARENT, WM_ERASEBKGND,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::app::{self, App, Group, MenuCmd};
-use crate::config::{self, Align, Edge, TabStyle};
+use crate::config::{self, Align, Edge, Scale, TabStyle};
 use crate::prompt;
 use crate::render::{self, text_in, with_font};
 use crate::{desktop, drop, edit};
@@ -41,6 +42,7 @@ pub fn idx_of(h: HWND) -> Option<usize> {
 
 pub fn create(app: &mut App, idx: usize) -> Option<HWND> {
     let r = app.groups[idx].tab_rect();
+    let scale = app.groups[idx].scale();
     let h = unsafe {
         CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -70,7 +72,7 @@ pub fn create(app: &mut App, idx: usize) -> Option<HWND> {
     // `place` rounds nothing for tabs (`radius = 0`); the silhouette comes from
     // the group style and has to be applied after the window has its size.
     crate::desktop::place(h, r, 0);
-    apply_shape(h, &app.groups[idx].style);
+    apply_shape(h, &app.groups[idx].style, scale);
     // Desktop icons can be dropped straight onto the handle: the files move
     // into this group's folder.
     drop::install(h, idx);
@@ -87,9 +89,10 @@ pub fn reposition(app: &mut App, idx: usize) {
         return;
     }
     let r = app.groups[idx].tab_rect();
+    let scale = app.groups[idx].scale();
     crate::desktop::place(h, r, 0);
     // The size may have changed (rotation when docking), so the region is rebuilt.
-    apply_shape(h, &app.groups[idx].style);
+    apply_shape(h, &app.groups[idx].style, scale);
 }
 
 pub fn set_alpha(h: HWND, alpha: u8) {
@@ -100,12 +103,12 @@ pub fn set_alpha(h: HWND, alpha: u8) {
 
 /// Clip a tab window to the shape chosen in the editor. The region is window
 /// relative, so it survives moves and display changes.
-pub fn apply_shape(h: HWND, style: &TabStyle) {
+pub fn apply_shape(h: HWND, style: &TabStyle, scale: Scale) {
     let mut rc = RECT::default();
     unsafe {
         let _ = GetClientRect(h, &mut rc);
         let (w, ht) = (rc.right.max(1), rc.bottom.max(1));
-        let radius = style.radius(w, ht);
+        let radius = style.radius(w, ht, scale);
         let rgn = if radius > 0 {
             CreateRoundRectRgn(0, 0, w + 1, ht + 1, radius * 2, radius * 2)
         } else {
@@ -130,7 +133,7 @@ pub fn restyle(app: &App, idx: usize) {
         g.alpha()
     };
     set_alpha(g.tab, alpha);
-    apply_shape(g.tab, &g.style);
+    apply_shape(g.tab, &g.style, g.scale());
     unsafe {
         let _ = InvalidateRect(g.tab, None, false);
         if app.open == Some(idx) && desktop::alive(g.panel) {
@@ -182,6 +185,12 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     a.arm_hide(i);
                 }
             });
+            LRESULT(0)
+        }
+        WM_DPICHANGED | WM_DPICHANGED_AFTERPARENT => {
+            // Settings > Scale, or this tab landed on another display: re-read
+            // the cached density and let every window re-place itself.
+            let _ = app::try_with(|a| a.reflow());
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -379,6 +388,7 @@ fn paint(app: &App, hwnd: HWND) {
             app.hover_tab == Some(idx),
             app.drop_hot == Some(idx),
             bar_of(g),
+            g.scale(),
         );
 
         let _ = EndPaint(hwnd, &ps);
@@ -422,6 +432,7 @@ pub fn paint_face(
     hovered: bool,
     dropping: bool,
     bar: Bar,
+    scale: Scale,
 ) {
     let bg = if dropping {
         render::rgb(44, 48, 46)
@@ -432,26 +443,27 @@ pub fn paint_face(
     };
     render::fill(hdc, rc, bg);
 
+    let strip_w = scale.px(4).max(2);
     let mut strip = *rc;
     match bar {
-        Bar::Top => strip.bottom = rc.top + 4,
-        Bar::Bottom => strip.top = rc.bottom - 4,
-        Bar::Left => strip.right = rc.left + 4,
-        Bar::Right => strip.left = rc.right - 4,
+        Bar::Top => strip.bottom = rc.top + strip_w,
+        Bar::Bottom => strip.top = rc.bottom - strip_w,
+        Bar::Left => strip.right = rc.left + strip_w,
+        Bar::Right => strip.left = rc.right - strip_w,
     }
     render::fill(hdc, &strip, accent);
 
     // A drop target answers the drag with a frame, not just a lighter face:
     // the drag cursor is over the tab and the label alone is easy to miss.
     if dropping {
-        outline(hdc, rc, accent);
+        outline(hdc, rc, accent, scale);
     }
 
-    draw_label(hdc, rc, name, style, vertical);
+    draw_label(hdc, rc, name, style, vertical, scale);
 }
 
-fn outline(hdc: HDC, rc: &RECT, color: COLORREF) {
-    let t = 2;
+fn outline(hdc: HDC, rc: &RECT, color: COLORREF, scale: Scale) {
+    let t = scale.px(2).max(1);
     let band = |l: i32, top: i32, r: i32, bottom: i32| RECT {
         left: l,
         top,
@@ -468,8 +480,8 @@ fn outline(hdc: HDC, rc: &RECT, color: COLORREF) {
     }
 }
 
-fn draw_label(hdc: HDC, rc: &RECT, name: &str, style: &TabStyle, vertical: bool) {
-    let pad = 8;
+fn draw_label(hdc: HDC, rc: &RECT, name: &str, style: &TabStyle, vertical: bool, scale: Scale) {
+    let pad = scale.px(8);
     let weight = if style.bold { 600 } else { 400 };
     let color = render::rgb(228, 228, 236);
     let fmt = match style.align {
@@ -479,7 +491,7 @@ fn draw_label(hdc: HDC, rc: &RECT, name: &str, style: &TabStyle, vertical: bool)
     } | DT_SINGLELINE
         | DT_VCENTER;
 
-    let f = render::font(style.size, weight, &style.font, 0);
+    let f = render::font(scale.px(style.size).max(1), weight, &style.font, 0);
     with_font(hdc, f, || {
         if vertical {
             // Turn the coordinate space instead of the glyphs: logical `x` runs
