@@ -244,8 +244,10 @@ fn main() {
             Err(e) => crate::log!("hotkey window failed: {e:?}"),
         }
 
-        if std::env::var("FOLDERS_SHOW").is_ok() {
-            let _ = app::try_with(|a| a.show(0));
+        if let Ok(show) = std::env::var("FOLDERS_SHOW") {
+            // Debug knob: the group to open at startup (`1`, `2`... default 0).
+            let idx = show.parse().unwrap_or(0);
+            let _ = app::try_with(|a| a.show(idx));
         }
 
         // Hidden window that owns the notification-area icon.

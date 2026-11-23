@@ -408,7 +408,6 @@ fn paint(app: &App, hwnd: HWND) {
             return;
         }
 
-        let label_font = render::font(s.px(12), 400, "Segoe UI", 0);
         // A group can move to a display that has fewer logical columns; the
         // stored choice stays, but the grid has to fit the screen it is on.
         let cols = config::clamp_cols(g.area(), g.cols).max(1);
@@ -443,7 +442,10 @@ fn paint(app: &App, hwnd: HWND) {
                 right: x + cell_w - s.px(3),
                 bottom: y + cell_h - s.px(4),
             };
-            with_font(hdc, label_font, || {
+            // A font per label: `with_font` owns and deletes what it is given, so
+            // one handle cannot be shared across items.
+            let f = render::font(s.px(12), 400, "Segoe UI", 0);
+            with_font(hdc, f, || {
                 text_in(
                     hdc,
                     &item.name,
